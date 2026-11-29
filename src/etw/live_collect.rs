@@ -122,7 +122,7 @@ pub(super) struct SessionReport {
     effective_enable_flags: u32,
     pool_after_open: Pool,
     reader_open_qpc: String,
-    process_trace_entered_qpc: String,
+    process_trace_call_attempt_qpc: String,
     effective_flags_sampled_qpc: String,
     qpc_frequency_from_open_trace: Option<String>,
     first_callback_arrival_qpc: Option<String>,
@@ -386,7 +386,7 @@ impl ConsumerClose {
 
 struct ReaderOpened {
     opened_qpc: i64,
-    entered_qpc: i64,
+    call_attempt_qpc: i64,
     header_frequency: Option<i64>,
 }
 
@@ -466,7 +466,7 @@ impl<O: Send + 'static> Consumer<O> {
                 let ready = (|| {
                     Ok(ReaderOpened {
                         opened_qpc: qpc()?,
-                        entered_qpc: qpc()?,
+                        call_attempt_qpc: qpc()?,
                         header_frequency: (log.LogfileHeader.PerfFreq > 0)
                             .then_some(log.LogfileHeader.PerfFreq),
                     })
@@ -790,7 +790,7 @@ pub(super) fn collect<O: Send + 'static>(
         effective_enable_flags: native.flags,
         pool_after_open: native.pool,
         reader_open_qpc: opened.opened_qpc.to_string(),
-        process_trace_entered_qpc: opened.entered_qpc.to_string(),
+        process_trace_call_attempt_qpc: opened.call_attempt_qpc.to_string(),
         effective_flags_sampled_qpc: native.flags_sampled.to_string(),
         qpc_frequency_from_open_trace: opened.header_frequency.map(|v| v.to_string()),
         first_callback_arrival_qpc: drained.first_arrival.map(|v| v.to_string()),

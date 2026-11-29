@@ -570,5 +570,12 @@ mod tests {
             number(&report["whole_system"]["distribution"]["total"]["events"])
                 >= number(&aggregate["distribution"]["total"]["events"])
         );
+        let repeated = run(Request {
+            seconds: 1,
+            whole_system: true,
+            groups: Vec::new(),
+        })
+        .expect("a completed capture releases the same process to survey again");
+        assert_eq!(repeated["session"]["cleanup"], "confirmed");
     }
 }
