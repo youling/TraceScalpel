@@ -173,6 +173,13 @@ fn handle(line: &[u8], survey_only: bool) -> Option<Value> {
             "id": id,
             "result": {
                 "version": env!("CARGO_PKG_VERSION"),
+                "api_contract": "tracescalpel.agent-api.v1",
+                "runtime": {
+                    "os": std::env::consts::OS,
+                    "arch": std::env::consts::ARCH,
+                    "mode": if survey_only { "survey_only" } else { "full" },
+                    "token_elevated": startup::token_elevated().ok(),
+                },
                 "methods": if survey_only { &[
                     "camera.capabilities", "camera.survey_idle"
                 ][..] } else { &[

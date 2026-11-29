@@ -1,6 +1,7 @@
 #![cfg(windows)]
 
 use std::ffi::OsStr;
+use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::process::{Command, Stdio};
 use std::ptr::{null_mut, without_provenance};
@@ -79,14 +80,34 @@ fn survey_only_launch_does_not_need_an_evidence_directory() {
     let result = Command::new(env!("CARGO_BIN_EXE_tracescalpel-capture"))
         .arg("--survey")
         .env_remove("TRACESCALPEL_EVIDENCE_DIR")
-        .stdin(Stdio::null())
-        .output();
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
     match result {
-        Ok(output) => assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        ),
+        Ok(mut child) => {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"camera.capabilities\"}\n")
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let capabilities = &response["result"];
+            assert_eq!(capabilities["api_contract"], "tracescalpel.agent-api.v1");
+            assert_eq!(capabilities["runtime"]["mode"], "survey_only");
+            assert_eq!(capabilities["runtime"]["token_elevated"], true);
+            assert_eq!(
+                capabilities["methods"],
+                serde_json::json!(["camera.capabilities", "camera.survey_idle"])
+            );
+        }
         Err(error) => assert_eq!(error.raw_os_error(), Some(740), "{error}"),
     }
 }

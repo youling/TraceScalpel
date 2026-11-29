@@ -101,6 +101,12 @@ fn stdio_protocol_and_owned_fixture_end_to_end() {
     }
     assert_eq!(rows[4], rows[5], "repeated IDs identify separate calls");
     assert_eq!(rows[4]["id"].to_string(), "9007199254740993123456789");
+    let capabilities = &rows[4]["result"];
+    assert_eq!(capabilities["api_contract"], "tracescalpel.agent-api.v1");
+    assert_eq!(capabilities["runtime"]["os"], "windows");
+    assert_eq!(capabilities["runtime"]["arch"], std::env::consts::ARCH);
+    assert_eq!(capabilities["runtime"]["mode"], "full");
+    assert!(capabilities["runtime"]["token_elevated"].is_boolean());
     assert!(
         rows[4]["result"]["methods"]
             .as_array()

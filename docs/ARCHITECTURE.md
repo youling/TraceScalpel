@@ -38,7 +38,7 @@ flowchart TD
 | 层 | 裁决与待验证项 |
 | --- | --- |
 | Windows 基座 | ETW 管理缓冲和会话计数，WPR 提供原生 profile 与录制，WPA 复核 ETL。循环覆盖是保留语义，应从 ETW 丢失、消费者积压和导出错误分别计量。源端过滤要按 provider、OS 和 profile 验证。 [ETW 会话字段](https://learn.microsoft.com/en-us/windows/win32/etw/event-trace-properties) · [WPR 命令手册](https://learn.microsoft.com/en-us/windows-hardware/test/wpt/wpr-command-line-options) |
-| 控制面 | 工具驱动、权限/进程闭包、READY、trigger、drain、manifest。现有 Python 属于这类 glue，生产控制面与需要自有热路径的情况分别比较。 |
+| 控制面 | 工具驱动、权限/进程闭包、READY、trigger、drain、manifest。现有 Python 属于这类 glue，生产控制面与需要自有热路径的情况分别比较。节点内控制与查询以 [Agent API 合同](AGENT-API.md) 为入口。舰队运行器负责解析节点、校验权限和选择传输。 |
 | 架构参照 | Stuttometer 提供环形保留、触发前后窗口和时钟映射设计的参照。GPL 代码及构建物不引入本项目。 [上游许可](https://github.com/xdr0p/stuttometer/blob/1999d3c75d87c24b4b217110dbadcd08d5e38d22/LICENSE) |
 | 交叉验证 | Procmon 是文件/注册表/进程线程的 ground-truth oracle，限定其支持的事件和实际捕获配置。保留 PML，CSV 为派生。合成 fixture 的生成序号作为独立分母。 [Sysinternals Procmon](https://learn.microsoft.com/en-us/sysinternals/downloads/procmon) |
 | 可选运行时探针 | DynamoRIO/Frida 是 RuntimeProbeAdapter 候选。只有系统层和日志无法区分假设时，才按目标/version/覆盖选择一个有界传感器。具名记录附加开销、探针盲区和丢失；默认关闭。 [DynamoRIO 文档](https://dynamorio.org/page_drcachesim.html) · [Frida Stalker](https://frida.re/docs/stalker/) |

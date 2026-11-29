@@ -4,7 +4,11 @@ High-precision Windows tracing for AI agents.
 
 ## Windows prototype
 
-TraceScalpel starts as a headless executable. Its current fixture measures five
+TraceScalpel is API First. Agent clients call its headless JSON-RPC interface.
+The [Agent API contract](docs/AGENT-API.md) covers discovery, compatible artifacts
+and invocation on a managed node.
+
+Its current fixture measures five
 operations it performs itself: SHA-256 hashing of the executable file, an
 application marker, an anonymous pipe exchange, a localhost TCP exchange, and a
 temporary file write, read, and cleanup. Each event has a process ID, a
@@ -29,8 +33,8 @@ cargo build --locked
 
 Send one UTF-8 JSON-RPC 2.0 request per line. The executable returns one
 newline-delimited response per request with an ID and keeps diagnostics on
-stderr. Requests are limited to 65,536 bytes before the line feed. Omit
-`params` or pass an empty object. Batches are unsupported. For a fixture run
+stderr. Requests are limited to 65,536 bytes before the line feed. For capability
+discovery and the self-reporting fixture, omit `params` or pass `{}`. Batches are unsupported. For a fixture run
 whose result you need, include an ID and wait for its response before ending
 the process. A successful result contains `schema_version`, `capture_id`,
 `clock`, and `events`. A fixture failure returns error `-32603` with
