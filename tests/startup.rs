@@ -73,3 +73,20 @@ fn direct_launch_respects_the_current_windows_token() {
         Err(error) => assert_eq!(error.raw_os_error(), Some(740), "{error}"),
     }
 }
+
+#[test]
+fn survey_only_launch_does_not_need_an_evidence_directory() {
+    let result = Command::new(env!("CARGO_BIN_EXE_tracescalpel-capture"))
+        .arg("--survey")
+        .env_remove("TRACESCALPEL_EVIDENCE_DIR")
+        .stdin(Stdio::null())
+        .output();
+    match result {
+        Ok(output) => assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        ),
+        Err(error) => assert_eq!(error.raw_os_error(), Some(740), "{error}"),
+    }
+}

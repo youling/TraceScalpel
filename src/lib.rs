@@ -3,10 +3,10 @@ mod evidence;
 mod fixture;
 mod startup;
 mod storage;
-#[cfg(test)]
 mod survey;
 mod timebase;
 
+use etw::live_survey;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json, value::RawValue};
 use std::collections::BTreeMap;
@@ -100,7 +100,23 @@ fn operation_response(id: Value, outcome: io::Result<Value>) -> Value {
     }
 }
 
-fn handle(line: &[u8]) -> Option<Value> {
+fn survey_response(id: Value, params: Option<&&RawValue>) -> Value {
+    let Some(request) = params.and_then(|value| serde_json::from_str(value.get()).ok()) else {
+        return error(id, -32602, "Invalid system survey parameters");
+    };
+    match live_survey::run(request) {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Err(failure) => json!({
+            "jsonrpc": "2.0", "id": id, "error": {
+                "code": if failure.kind() == io::ErrorKind::InvalidInput { -32602 } else { -32011 },
+                "message": "System survey unavailable",
+                "data": {"kind": format!("{:?}", failure.kind()), "os_error": failure.raw_os_error(), "detail": failure.to_string()}
+            }
+        }),
+    }
+}
+
+fn handle(line: &[u8], survey_only: bool) -> Option<Value> {
     let request: &RawValue = match serde_json::from_slice(line) {
         Ok(value) => value,
         Err(_) => return Some(error(Value::Null, -32700, "Parse error")),
@@ -143,25 +159,36 @@ fn handle(line: &[u8]) -> Option<Value> {
             .and_then(|contents| contents.strip_suffix('}'))
             .is_some_and(|contents| contents.trim().is_empty())
     });
+    if survey_only
+        && !matches!(
+            method.as_str(),
+            "camera.capabilities" | "camera.survey_idle"
+        )
+    {
+        return respond.then(|| error(id, -32601, "Method not found"));
+    }
     let response = match (method.as_str(), valid_params) {
         ("camera.capabilities", true) => json!({
             "jsonrpc": "2.0",
             "id": id,
             "result": {
                 "version": env!("CARGO_PKG_VERSION"),
-                "methods": [
+                "methods": if survey_only { &[
+                    "camera.capabilities", "camera.survey_idle"
+                ][..] } else { &[
                     "camera.capabilities", "camera.run_fixture", "camera.record_fixture",
-                    "camera.verify_capture", "camera.query_events", "camera.inspect_storage"
-                ],
-                "storage_backends": ["sqlite", "segments", "redb"],
-                "fixture_sources": ["fixture_self_report", "etw_owned"],
-                "evidence_root_env": "TRACESCALPEL_EVIDENCE_DIR",
+                    "camera.verify_capture", "camera.query_events", "camera.inspect_storage", "camera.survey_idle"
+                ][..] },
+                "storage_backends": if survey_only { &[][..] } else { &["sqlite", "segments", "redb"][..] },
+                "fixture_sources": if survey_only { &[][..] } else { &["fixture_self_report", "etw_owned"][..] },
+                "evidence_root_env": (!survey_only).then_some("TRACESCALPEL_EVIDENCE_DIR"),
                 "transport": "JSON-RPC 2.0 over stdio, one request per line",
                 "max_request_bytes": MAX_LINE_BYTES,
+                "system_survey": {"aggregate_only": true, "requires_elevation": true, "maximum_seconds": 120},
                 "limitations": [
                     "Single requests only; batch requests are unsupported",
-                    "Fixture only; live camera capture is unsupported",
-                    "No arbitrary capture targets, shell execution, or socket transport"
+                    "Persistent captures support only owned fixtures",
+                    "No shell execution or socket transport"
                 ],
             }
         }),
@@ -201,12 +228,23 @@ fn handle(line: &[u8]) -> Option<Value> {
             startup::inspect().and_then(|status| Ok(serde_json::to_value(status)?)),
         ),
         ("camera.inspect_storage", false) => error(id, -32602, "Invalid params"),
+        ("camera.survey_idle", _) if !respond => return None,
+        ("camera.survey_idle", _) => survey_response(id, object.get("params")),
         _ => error(id, -32601, "Method not found"),
     };
     respond.then_some(response)
 }
 
 pub fn serve() -> io::Result<()> {
+    serve_stdio(false)
+}
+
+pub fn serve_survey() -> io::Result<()> {
+    startup::require_elevation()?;
+    serve_stdio(true)
+}
+
+fn serve_stdio(survey_only: bool) -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut input = stdin.lock();
@@ -219,7 +257,7 @@ pub fn serve() -> io::Result<()> {
                 -32600,
                 "Request exceeds maximum line length",
             )),
-            Line::Data(line) => handle(&line),
+            Line::Data(line) => handle(&line, survey_only),
         };
         if let Some(response) = response {
             serde_json::to_writer(&mut output, &response)?;

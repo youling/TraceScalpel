@@ -87,3 +87,25 @@ cargo test --release --locked measure_owned_etw_and_clock_calls -- --ignored --n
 实时统计在独立的 Windows 托管测试机由两个自有正控建立 READY。两秒测量窗内，由同一测试程序创建一个空文件，再分五批打开该文件，每批 64 次。进程启动另有一次配对正控。统计只纳入已归属的进程和文件事件，按来源、事件 ID、opcode 和版本分组，记录事件数、ETW 用户数据字节、单事件最小与最大长度及约 100 ms 的峰值桶。每种已观测事件只读一次 TDH 顶层字段定义。窗外的同身份事件标为未测，聚合器只报告收到的数据。 [TDH 事件元数据](https://learn.microsoft.com/en-us/windows/win32/api/tdh/nf-tdh-tdhgeteventinformation)
 
 实时会话将数据交给内存中的消费者。统计持有有界计数和 schema 字段名，测试报告仅包含汇总与正控回执。ETW 用户数据字节用于判断原始事件体量。总磁盘格式开销、网络线速和业务内容使用各自的独立测量口径。 [ETW 实时消费者](https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-processtrace)
+
+### Windows 同窗摸底接口
+
+`tracescalpel-capture.exe --survey` 在管理员令牌下通过 stdio 接收 `camera.survey_idle`。这个模式无需设置证据目录，响应只返回 JSON 统计。`whole_system: true` 明确选择 Windows 系统事件范围。`seconds` 允许 1–120，可指定空进程组或最多两个互斥进程组。每个实例用 PID 和十进制字符串形式的创建 FILETIME 指定。进程启动时间可从 .NET `Process.StartTime.ToFileTimeUtc()` 获得。 [Windows 进程标识与句柄](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/ns-processthreadsapi-process_information)
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"camera.survey_idle","params":{"seconds":60,"whole_system":true,"groups":[]}}
+```
+
+```mermaid
+flowchart LR
+    request["明确的整机窗口和进程实例"] --> collect["Windows 实时 ETW 会话"]
+    collect --> classify["事件类别与主体标识"]
+    classify --> aggregate["整机和进程组计数"]
+    request --> identities["固定的进程与初始线程实例"]
+    identities --> aggregate
+    aggregate --> summary["JSON 汇总"]
+```
+
+ETW 会话负责原始 QPC 区间、内存缓冲和系统丢失计数。事件归类使用文档确认的标识和字段。进程组归属使用来源的主体 PID，或使用启动前已核验并留有句柄的发起线程，覆盖率由报告注明。在窗口内新建的线程可能无法通过线程途径归属。整机分开报告来源未分类、主体未解析和已知主体不在目标组的计数。来源数为零时保留 `unobserved`，通过独立正控判断传感器是否可用。 [ETW 事件类别和缓冲配置](https://learn.microsoft.com/en-us/windows/win32/etw/event-trace-properties) · [磁盘发起线程字段](https://learn.microsoft.com/en-us/windows/win32/etw/diskio-typegroup1)
+
+统计量包括供比较的 ETW 事件体字节数、约 100 ms 峰值、事件版本和有限的顶层字段目录。字段值、事件体与路径不进入输出。进程组覆盖率、采集丢失、文件与磁盘之间的重复观测分别解释，实机规模以 [#10](https://github.com/youling/TraceScalpel/issues/10) 的窗口回执为准。
