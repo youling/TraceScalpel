@@ -432,6 +432,7 @@ fn exercise(request: Request, workload: impl FnOnce() -> io::Result<()>) -> io::
     request.validate()?;
     crate::startup::require_elevation()?;
     let before = sample_resources();
+    let clock_before = crate::timebase::sample().ok();
     let selection = Selection::pin(request.groups)?;
     let (observer, session) = live_collect::collect(
         observe::FLAGS,
@@ -441,7 +442,9 @@ fn exercise(request: Request, workload: impl FnOnce() -> io::Result<()>) -> io::
         workload,
     )?;
     let after = sample_resources();
+    let clock_after = crate::timebase::sample().ok();
     let mut report = observer.report(session);
+    report["clock_anchors"] = json!({"before_selection": clock_before, "after_drain": clock_after});
     report["collector_process_resources"] = json!({
         "scope": "process_totals_from_before_selection_through_drain",
         "cpu_100ns_delta": before.cpu_100ns.zip(after.cpu_100ns).and_then(|(start, end)| end.checked_sub(start)),

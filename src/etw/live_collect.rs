@@ -1,14 +1,16 @@
 //! Real-time system ETW delivery for a bounded passive window.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use super::*;
-use windows_sys::Win32::Foundation::ERROR_CTX_CLOSE_PENDING;
+use windows_sys::Win32::Foundation::{
+    ERROR_CTX_CLOSE_PENDING, ERROR_INVALID_HANDLE, ERROR_WMI_INSTANCE_NOT_FOUND,
+};
 use windows_sys::Win32::System::Diagnostics::Etw::{
     EVENT_TRACE_CONTROL, EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_CONTROL_UPDATE,
     EVENT_TRACE_FLAG_NO_SYSCONFIG, EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING,
@@ -22,6 +24,38 @@ const SETUP_LIMIT: Duration = Duration::from_secs(5);
 const ARMING_LEAD: Duration = Duration::from_millis(250);
 const STOP_GRACE: Duration = Duration::from_secs(3);
 const DRAIN_GRACE: Duration = Duration::from_secs(3);
+const CLOSE_GRACE: Duration = Duration::from_millis(500);
+
+static CAPTURE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct Flight {
+    gate: &'static AtomicBool,
+    unconfirmed: AtomicBool,
+}
+
+impl Flight {
+    fn acquire(gate: &'static AtomicBool) -> io::Result<Arc<Self>> {
+        gate.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "another ETW capture owns the session lifecycle or cleanup remains unconfirmed",
+                )
+            })?;
+        Ok(Arc::new(Self {
+            gate,
+            unconfirmed: AtomicBool::new(false),
+        }))
+    }
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        if !self.unconfirmed.load(Ordering::Acquire) {
+            self.gate.store(false, Ordering::Release);
+        }
+    }
+}
 
 #[derive(Clone, Copy, Serialize)]
 pub(super) struct Window {
@@ -61,7 +95,11 @@ impl Pool {
         self.buffer_kib > 0
             && self.maximum_buffers > 0
             && u64::from(self.buffer_kib)
-                * u64::from(self.maximum_buffers.max(self.allocated_buffers))
+                * u64::from(
+                    self.maximum_buffers
+                        .max(self.minimum_buffers)
+                        .max(self.allocated_buffers),
+                )
                 <= MAX_POOL_KIB
     }
 }
@@ -95,11 +133,12 @@ pub(super) struct SessionReport {
     callback_panicked: bool,
     stop_requested_qpc: Option<String>,
     stop_returned_qpc: Option<String>,
-    stop_win32_status: u32,
+    stop_win32_status: Option<u32>,
     stop_stats: Option<NativeStats>,
     consumer_drain_win32_status: u32,
-    consumer_close_win32_status: u32,
+    consumer_close_win32_status: Option<u32>,
     forced_consumer_close: bool,
+    cleanup: &'static str,
     trace_file_configured: bool,
 }
 
@@ -143,10 +182,11 @@ struct LiveSession {
     id: SessionId,
     name: Vec<u16>,
     active: bool,
+    flight: Arc<Flight>,
 }
 
 impl LiveSession {
-    fn start() -> io::Result<Self> {
+    fn start(flight: Arc<Flight>) -> io::Result<Self> {
         let guid = new_guid()?;
         let name = session_name(&guid);
         let mut properties = session_properties(guid);
@@ -159,6 +199,7 @@ impl LiveSession {
             id: SessionId { handle, guid },
             name,
             active: true,
+            flight,
         })
     }
 
@@ -167,8 +208,10 @@ impl LiveSession {
         let requested = qpc().ok();
         let code = self.id.control(&mut p, EVENT_TRACE_CONTROL_STOP);
         let returned = qpc().ok();
-        let stats = if code == ERROR_SUCCESS {
+        if code == ERROR_SUCCESS || code == ERROR_WMI_INSTANCE_NOT_FOUND {
             self.active = false;
+        }
+        let stats = if code == ERROR_SUCCESS {
             Some(NativeStats {
                 events_lost: p.properties.EventsLost,
                 realtime_buffers_lost: p.properties.RealTimeBuffersLost,
@@ -192,6 +235,9 @@ impl Drop for LiveSession {
         if self.active {
             let _ = self.stop();
         }
+        if self.active {
+            self.flight.unconfirmed.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -203,15 +249,9 @@ struct StopResult {
 }
 
 enum StopWhen {
+    Arm(u32),
     Deadline(Instant),
     Now,
-}
-
-fn watch(mut session: LiveSession, commands: Receiver<StopWhen>) -> StopResult {
-    if let Ok(StopWhen::Deadline(end)) = commands.recv_timeout(SETUP_LIMIT) {
-        let _ = commands.recv_timeout(end.saturating_duration_since(Instant::now()));
-    }
-    session.stop()
 }
 
 struct Run<O> {
@@ -279,22 +319,210 @@ unsafe extern "system" fn buffer<O>(log: *mut EVENT_TRACE_LOGFILEW) -> u32 {
     0
 }
 
-struct ConsumerHandle(Option<PROCESSTRACE_HANDLE>);
+enum HandleState {
+    Opening,
+    Open(PROCESSTRACE_HANDLE),
+    Closing,
+    Closed,
+}
 
-impl ConsumerHandle {
-    fn close(&mut self) -> u32 {
-        self.0.take().map_or(ERROR_SUCCESS, |handle| {
-            // SAFETY: This handle was acquired by OpenTrace and is only closed here. Real-time
-            // handles may be closed while ProcessTrace is still draining.
-            unsafe { CloseTrace(handle) }
+struct ConsumerClose {
+    handle: Mutex<HandleState>,
+    closed: Condvar,
+    abort: Arc<AtomicBool>,
+    flight: Arc<Flight>,
+    report: mpsc::SyncSender<u32>,
+}
+
+impl ConsumerClose {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HandleState> {
+        self.handle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn close_once(&self) {
+        let handle = {
+            let mut state = self.lock();
+            let HandleState::Open(handle) = *state else {
+                return;
+            };
+            *state = HandleState::Closing;
+            handle
+        };
+        // SAFETY: Only the actor that replaced Open with Closing can close this OpenTrace
+        // handle. Windows permits CloseTrace while the corresponding real-time reader drains.
+        let code = unsafe { CloseTrace(handle) };
+        if !matches!(
+            code,
+            ERROR_SUCCESS | ERROR_CTX_CLOSE_PENDING | ERROR_INVALID_HANDLE
+        ) {
+            self.flight.unconfirmed.store(true, Ordering::Release);
+        }
+        *self.lock() = HandleState::Closed;
+        self.closed.notify_all();
+        let _ = self.report.send(code);
+    }
+
+    fn cancel(self: &Arc<Self>) {
+        self.abort.store(true, Ordering::Release);
+        if !matches!(*self.lock(), HandleState::Open(_)) {
+            return;
+        }
+        let close = Arc::clone(self);
+        // If creating a closer fails, the consumer still holds its guard and owns closure.
+        let _ = thread::Builder::new()
+            .name("tracescalpel-etw-close".into())
+            .spawn(move || close.close_once());
+    }
+
+    fn wait_closed(&self) {
+        let _state = self
+            .closed
+            .wait_while(self.lock(), |state| matches!(state, HandleState::Closing))
+            .unwrap_or_else(|error| error.into_inner());
+    }
+}
+
+struct ReaderOpened {
+    opened_qpc: i64,
+    entered_qpc: i64,
+    header_frequency: Option<i64>,
+}
+
+struct Drained<O> {
+    output: Option<O>,
+    code: u32,
+    panicked: bool,
+    first_arrival: Option<i64>,
+    first_in_window: Option<i64>,
+    inside: u64,
+    outside: u64,
+    before_initialization: u64,
+}
+
+struct Consumer<O> {
+    opened: Receiver<io::Result<ReaderOpened>>,
+    drained: Receiver<Drained<O>>,
+    closed: Receiver<u32>,
+    close: Arc<ConsumerClose>,
+}
+
+impl<O: Send + 'static> Consumer<O> {
+    fn start(
+        flight: Arc<Flight>,
+        mut name: Vec<u16>,
+        initialize: Receiver<Run<O>>,
+        observe: fn(&mut O, &EVENT_RECORD),
+    ) -> io::Result<Self> {
+        let (opening, opened) = mpsc::sync_channel(1);
+        let (draining, drained) = mpsc::sync_channel(1);
+        let (closing, closed) = mpsc::sync_channel(1);
+        let close = Arc::new(ConsumerClose {
+            handle: Mutex::new(HandleState::Opening),
+            closed: Condvar::new(),
+            abort: Arc::new(AtomicBool::new(false)),
+            flight,
+            report: closing,
+        });
+        let worker = Arc::clone(&close);
+        thread::Builder::new()
+            .name("tracescalpel-etw-read".into())
+            .spawn(move || {
+                let mut context = Box::new(CallbackContext {
+                    initialize,
+                    run: None,
+                    observe,
+                    abort: Arc::clone(&worker.abort),
+                    panicked: false,
+                    first_arrival: None,
+                    first_in_window: None,
+                    inside: 0,
+                    outside: 0,
+                    before_initialization: 0,
+                });
+                let mut log = EVENT_TRACE_LOGFILEW {
+                    LoggerName: name.as_mut_ptr(),
+                    Anonymous1: EVENT_TRACE_LOGFILEW_0 {
+                        ProcessTraceMode: PROCESS_TRACE_MODE_REAL_TIME
+                            | PROCESS_TRACE_MODE_EVENT_RECORD
+                            | PROCESS_TRACE_MODE_RAW_TIMESTAMP,
+                    },
+                    Anonymous2: EVENT_TRACE_LOGFILEW_1 {
+                        EventRecordCallback: Some(record::<O>),
+                    },
+                    BufferCallback: Some(buffer::<O>),
+                    Context: (&raw mut *context).cast(),
+                    ..Default::default()
+                };
+                // SAFETY: The worker holds the logfile, logger name and boxed callback memory
+                // until ProcessTrace returns and the one-shot close has completed.
+                let handle = unsafe { OpenTraceW(&mut log) };
+                if handle.Value == usize::MAX as u64 {
+                    let _ = opening.send(Err(io::Error::last_os_error()));
+                    return;
+                }
+                *worker.lock() = HandleState::Open(handle);
+                let ready = (|| {
+                    Ok(ReaderOpened {
+                        opened_qpc: qpc()?,
+                        entered_qpc: qpc()?,
+                        header_frequency: (log.LogfileHeader.PerfFreq > 0)
+                            .then_some(log.LogfileHeader.PerfFreq),
+                    })
+                })();
+                let valid = ready.is_ok();
+                let delivered = opening.send(ready).is_ok();
+                if valid && delivered && !worker.abort.load(Ordering::Acquire) {
+                    // SAFETY: The one OpenTrace handle and all callback memory belong to this
+                    // worker. Any concurrent native close is coordinated by ConsumerClose.
+                    let code =
+                        unsafe { ProcessTrace(&handle, 1, null::<FILETIME>(), null::<FILETIME>()) };
+                    let output = context
+                        .run
+                        .take()
+                        .or_else(|| context.initialize.try_recv().ok())
+                        .map(|run| run.output);
+                    let _ = draining.send(Drained {
+                        output,
+                        code,
+                        panicked: context.panicked,
+                        first_arrival: context.first_arrival,
+                        first_in_window: context.first_in_window,
+                        inside: context.inside,
+                        outside: context.outside,
+                        before_initialization: context.before_initialization,
+                    });
+                }
+                worker.close_once();
+                worker.wait_closed();
+                std::hint::black_box((&log, &name, &context));
+            })?;
+        Ok(Self {
+            opened,
+            drained,
+            closed,
+            close,
         })
     }
 }
 
-impl Drop for ConsumerHandle {
+impl<O> Drop for Consumer<O> {
     fn drop(&mut self) {
-        let _ = self.close();
+        self.close.cancel();
     }
+}
+
+fn receive_until<T>(source: &Receiver<T>, deadline: Instant, phase: &str) -> io::Result<T> {
+    source
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|failure| {
+            let kind = match failure {
+                RecvTimeoutError::Timeout => io::ErrorKind::TimedOut,
+                RecvTimeoutError::Disconnected => io::ErrorKind::BrokenPipe,
+            };
+            io::Error::new(kind, format!("ETW {phase} unavailable within deadline"))
+        })
 }
 
 fn ticks(duration: Duration, frequency: i64) -> io::Result<i64> {
@@ -305,30 +533,15 @@ fn ticks(duration: Duration, frequency: i64) -> io::Result<i64> {
 struct Armed {
     window: Window,
     end_wall: Instant,
+}
+
+struct NativeArmed {
     pool: Pool,
     flags: u32,
     flags_sampled: i64,
 }
 
-struct Profile {
-    flags: u32,
-    duration: Duration,
-    frequency: i64,
-}
-
-fn arm<O>(
-    session: SessionId,
-    profile: Profile,
-    initialize: impl FnOnce(Window) -> io::Result<O>,
-    configure: mpsc::SyncSender<Run<O>>,
-    stop: &mpsc::Sender<StopWhen>,
-    workload: impl FnOnce() -> io::Result<()>,
-) -> io::Result<Armed> {
-    let Profile {
-        flags,
-        duration,
-        frequency,
-    } = profile;
+fn arm_native(session: SessionId, flags: u32) -> io::Result<NativeArmed> {
     let mut p = session_properties(session.guid);
     win_status(session.control(&mut p, EVENT_TRACE_CONTROL_QUERY))?;
     let pool = Pool::from_native(&p.properties);
@@ -351,8 +564,76 @@ fn arm<O>(
             "effective ETW settings differ from requested scope or budget",
         ));
     }
-    let flags = p.properties.EnableFlags;
-    let pool = Pool::from_native(&p.properties);
+    Ok(NativeArmed {
+        flags: p.properties.EnableFlags,
+        pool: Pool::from_native(&p.properties),
+        flags_sampled,
+    })
+}
+
+struct Controller {
+    command: Sender<StopWhen>,
+    started: Receiver<io::Result<Vec<u16>>>,
+    armed: Receiver<io::Result<NativeArmed>>,
+    stopped: Receiver<StopResult>,
+}
+
+impl Controller {
+    fn start(flight: Arc<Flight>, startup_deadline: Instant) -> io::Result<Self> {
+        let (command, commands) = mpsc::channel();
+        let (starting, started) = mpsc::sync_channel(1);
+        let (arming, armed) = mpsc::sync_channel(1);
+        let (stopping, stopped) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("tracescalpel-etw-session".into())
+            .spawn(move || {
+                let mut session = match LiveSession::start(flight) {
+                    Ok(session) => session,
+                    Err(error) => {
+                        let _ = starting.send(Err(error));
+                        return;
+                    }
+                };
+                if starting.send(Ok(session.name.clone())).is_ok()
+                    && let Ok(StopWhen::Arm(flags)) =
+                        receive_until(&commands, startup_deadline, "arming command")
+                {
+                    let status = arm_native(session.id, flags);
+                    let native_armed = status.is_ok();
+                    if arming.send(status).is_ok()
+                        && native_armed
+                        && let Ok(StopWhen::Deadline(end)) =
+                            receive_until(&commands, startup_deadline, "window deadline")
+                    {
+                        let _ = receive_until(&commands, end, "stop command");
+                    }
+                }
+                let _ = stopping.send(session.stop());
+                // Drop retries only our own still-active session. The flight outlives that retry.
+            })?;
+        Ok(Self {
+            command,
+            started,
+            armed,
+            stopped,
+        })
+    }
+}
+
+impl Drop for Controller {
+    fn drop(&mut self) {
+        let _ = self.command.send(StopWhen::Now);
+    }
+}
+
+fn arm<O>(
+    duration: Duration,
+    frequency: i64,
+    initialize: impl FnOnce(Window) -> io::Result<O>,
+    configure: mpsc::SyncSender<Run<O>>,
+    stop: &Sender<StopWhen>,
+    workload: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Armed> {
     let start_tick = qpc()?;
     let start_wall = Instant::now() + ARMING_LEAD;
     let start = start_tick
@@ -384,18 +665,13 @@ fn arm<O>(
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ETW setup deadline elapsed"))?;
     thread::sleep(start_wall.saturating_duration_since(Instant::now()));
     workload()?;
-    Ok(Armed {
-        window,
-        end_wall,
-        pool,
-        flags,
-        flags_sampled,
-    })
+    Ok(Armed { window, end_wall })
 }
 
 /// Own one bounded real-time session. The observer receives borrowed records in the requested
-/// half-open QPC window. The workload must return promptly; the session watchdog is independent.
-pub(super) fn collect<O: Send>(
+/// half-open QPC window. Initialization and the owned fixture workload run synchronously on the
+/// caller. Native threads can outlive a failed capture and hold the in-flight guard until cleanup.
+pub(super) fn collect<O: Send + 'static>(
     flags: u32,
     duration: Duration,
     initialize: impl FnOnce(Window) -> io::Result<O>,
@@ -409,173 +685,142 @@ pub(super) fn collect<O: Send>(
         ));
     }
     let frequency = frequency()?;
-    let profile = Profile {
-        flags,
+    let flight = Flight::acquire(&CAPTURE_IN_FLIGHT)?;
+    let startup_deadline = Instant::now() + SETUP_LIMIT;
+    let controller = Controller::start(Arc::clone(&flight), startup_deadline)?;
+    let name = receive_until(&controller.started, startup_deadline, "session start")??;
+    let (configure, configured) = mpsc::sync_channel(1);
+    let consumer = Consumer::start(flight, name, configured, observe)?;
+    let opened = receive_until(&consumer.opened, startup_deadline, "consumer open")??;
+    if opened
+        .header_frequency
+        .is_some_and(|actual| actual != frequency)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ETW and host QPC frequencies differ",
+        ));
+    }
+    controller
+        .command
+        .send(StopWhen::Arm(flags))
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ETW setup deadline elapsed"))?;
+    let native = receive_until(&controller.armed, startup_deadline, "provider activation")??;
+    let armed = arm(
         duration,
         frequency,
-    };
-    let session = LiveSession::start()?;
-    let id = session.id;
-    let mut name = session.name.clone();
-    let (configure, configured) = mpsc::sync_channel(1);
-    let abort = Arc::new(AtomicBool::new(false));
-    let mut context = Box::new(CallbackContext {
-        initialize: configured,
-        run: None,
-        observe,
-        abort: Arc::clone(&abort),
-        panicked: false,
-        first_arrival: None,
-        first_in_window: None,
-        inside: 0,
-        outside: 0,
-        before_initialization: 0,
-    });
-    let mut log = EVENT_TRACE_LOGFILEW {
-        LoggerName: name.as_mut_ptr(),
-        Anonymous1: EVENT_TRACE_LOGFILEW_0 {
-            ProcessTraceMode: PROCESS_TRACE_MODE_REAL_TIME
-                | PROCESS_TRACE_MODE_EVENT_RECORD
-                | PROCESS_TRACE_MODE_RAW_TIMESTAMP,
-        },
-        Anonymous2: EVENT_TRACE_LOGFILEW_1 {
-            EventRecordCallback: Some(record::<O>),
-        },
-        BufferCallback: Some(buffer::<O>),
-        Context: (&raw mut *context).cast(),
-        ..Default::default()
-    };
+        initialize,
+        configure,
+        &controller.command,
+        workload,
+    )?;
 
-    thread::scope(|scope| {
-        let (command, commands) = mpsc::channel();
-        let (stopped, stop_result) = mpsc::sync_channel(1);
-        let watcher = scope.spawn(move || {
-            let _ = stopped.send(watch(session, commands));
-        });
-        // SAFETY: The logfile, terminated name and boxed callback context live throughout processing.
-        let native_handle = unsafe { OpenTraceW(&mut log) };
-        if native_handle.Value == usize::MAX as u64 {
-            let err = io::Error::last_os_error();
-            let _ = command.send(StopWhen::Now);
-            return Err(err);
-        }
-        let mut consumer = ConsumerHandle(Some(native_handle));
-        let reader_open_qpc = qpc()?;
-        let header_frequency =
-            (log.LogfileHeader.PerfFreq > 0).then_some(log.LogfileHeader.PerfFreq);
-        if header_frequency.is_some_and(|observed| observed != frequency) {
-            let _ = command.send(StopWhen::Now);
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "ETW and host QPC frequencies differ",
-            ));
-        }
-        let (entered, entered_at) = mpsc::sync_channel(1);
-        let (done, done_status) = mpsc::sync_channel(1);
-        let processor = scope.spawn(move || {
-            let _ = entered.send(qpc());
-            // SAFETY: This thread owns synchronous processing of the one real-time consumer.
-            let status =
-                unsafe { ProcessTrace(&native_handle, 1, null::<FILETIME>(), null::<FILETIME>()) };
-            let _ = done.send(status);
-            status
-        });
-        let processing = entered_at
-            .recv_timeout(SETUP_LIMIT)
-            .map_err(|_| {
+    let early_drain = consumer.drained.try_recv().ok();
+    let stop_deadline = if early_drain.is_some() && Instant::now() < armed.end_wall {
+        let _ = controller.command.send(StopWhen::Now);
+        Instant::now() + STOP_GRACE
+    } else {
+        armed.end_wall + STOP_GRACE
+    };
+    let stop = receive_until(&controller.stopped, stop_deadline, "native stop").ok();
+    let mut forced_close = !stop.as_ref().is_some_and(|s| s.code == ERROR_SUCCESS);
+    if forced_close {
+        consumer.close.cancel();
+    }
+    let mut close_deadline = Instant::now() + DRAIN_GRACE;
+    let drained = early_drain.map_or_else(
+        || receive_until(&consumer.drained, close_deadline, "consumer drain"),
+        Ok,
+    );
+    let drained = match drained {
+        Ok(result) => result,
+        Err(_) => {
+            forced_close = true;
+            consumer.close.cancel();
+            close_deadline = Instant::now() + CLOSE_GRACE;
+            receive_until(
+                &consumer.drained,
+                close_deadline,
+                "consumer drain after closure request",
+            )
+            .map_err(|error| {
                 io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "ETW consumer did not enter ProcessTrace",
+                    error.kind(),
+                    format!("{error}; native cleanup remains pending or unconfirmed"),
                 )
-            })
-            .and_then(|result| result);
-        let armed = processing
-            .as_ref()
-            .map_err(|error| io::Error::new(error.kind(), error.to_string()))
-            .and_then(|_| arm(id, profile, initialize, configure, &command, workload));
-        if armed.is_err() {
-            let _ = command.send(StopWhen::Now);
+            })?
         }
-        let stop_wait = armed.as_ref().map_or(STOP_GRACE, |a| {
-            a.end_wall.saturating_duration_since(Instant::now()) + STOP_GRACE
+    };
+    let close_code = receive_until(&consumer.closed, close_deadline, "consumer closure").ok();
+    if close_code.is_none() {
+        forced_close = true;
+        consumer.close.cancel();
+    }
+    let output = drained
+        .output
+        .ok_or_else(|| io::Error::other("ETW consumer exited before installing the accumulator"))?;
+    let complete = !forced_close
+        && !drained.panicked
+        && drained.code == ERROR_SUCCESS
+        && matches!(close_code, Some(ERROR_SUCCESS | ERROR_CTX_CLOSE_PENDING))
+        && stop.as_ref().is_some_and(|stopped| {
+            stopped.code == ERROR_SUCCESS
+                && stopped
+                    .requested
+                    .is_some_and(|tick| tick >= armed.window.end)
+                && stopped.stats.is_some_and(|stats| {
+                    stats.events_lost == 0
+                        && stats.realtime_buffers_lost == 0
+                        && stats.log_buffers_lost == 0
+                        && stats.pool.within_limit()
+                })
         });
-        let stop = stop_result.recv_timeout(stop_wait);
-        let mut forced_close = !matches!(&stop, Ok(s) if s.code == ERROR_SUCCESS);
-        if !forced_close {
-            forced_close = matches!(
-                done_status.recv_timeout(DRAIN_GRACE),
-                Err(RecvTimeoutError::Timeout)
-            );
-        }
-        if forced_close {
-            abort.store(true, Ordering::Release);
-        }
-        let mut close_code = ERROR_SUCCESS;
-        if forced_close {
-            close_code = consumer.close();
-        }
-        let drain_code = processor
-            .join()
-            .map_err(|_| io::Error::other("ETW consumer thread panicked"))?;
-        if !forced_close {
-            close_code = consumer.close();
-        }
-        watcher
-            .join()
-            .map_err(|_| io::Error::other("ETW watchdog panicked"))?;
-        let armed = armed?;
-        let stop = stop
-            .or_else(|_| stop_result.try_recv())
-            .map_err(|_| io::Error::other("ETW watchdog returned no native stop result"))?;
-        let processed = context
-            .run
-            .take()
-            .or_else(|| context.initialize.try_recv().ok())
-            .ok_or_else(|| io::Error::other("ETW consumer returned no accumulator"))?;
-        let complete = !forced_close
-            && !context.panicked
-            && stop.code == ERROR_SUCCESS
-            && stop.requested.is_some_and(|tick| tick >= armed.window.end)
-            && drain_code == ERROR_SUCCESS
-            && (close_code == ERROR_SUCCESS || close_code == ERROR_CTX_CLOSE_PENDING)
-            && header_frequency.is_none_or(|freq| freq == armed.window.frequency)
-            && stop.stats.is_some_and(|stats| {
-                stats.events_lost == 0
-                    && stats.realtime_buffers_lost == 0
-                    && stats.log_buffers_lost == 0
-                    && stats.pool.within_limit()
-            });
-        let report = SessionReport {
-            window: armed.window,
-            complete,
-            requested_duration_ns: duration.as_nanos().to_string(),
-            logger_mode: "named_system_logger_realtime",
-            readiness: "reader_open; provider readiness not independently established",
-            effective_enable_flags: armed.flags,
-            pool_after_open: armed.pool,
-            reader_open_qpc: reader_open_qpc.to_string(),
-            process_trace_entered_qpc: processing?.to_string(),
-            effective_flags_sampled_qpc: armed.flags_sampled.to_string(),
-            qpc_frequency_from_open_trace: header_frequency.map(|v| v.to_string()),
-            first_callback_arrival_qpc: context.first_arrival.map(|v| v.to_string()),
-            first_window_event_qpc: context.first_in_window.map(|v| v.to_string()),
-            callbacks_in_window: context.inside,
-            callbacks_outside_window: context.outside,
-            callbacks_before_configuration: context.before_initialization,
-            callback_panicked: context.panicked,
-            stop_requested_qpc: stop.requested.map(|v| v.to_string()),
-            stop_returned_qpc: stop.returned.map(|v| v.to_string()),
-            stop_win32_status: stop.code,
-            stop_stats: stop.stats,
-            consumer_drain_win32_status: drain_code,
-            consumer_close_win32_status: close_code,
-            forced_consumer_close: forced_close,
-            trace_file_configured: false,
-        };
-        Ok((processed.output, report))
-    })
+    let cleanup_confirmed = matches!(
+        close_code,
+        Some(ERROR_SUCCESS | ERROR_CTX_CLOSE_PENDING | ERROR_INVALID_HANDLE)
+    ) && stop.as_ref().is_some_and(|stopped| {
+        matches!(stopped.code, ERROR_SUCCESS | ERROR_WMI_INSTANCE_NOT_FOUND)
+    });
+    let report = SessionReport {
+        window: armed.window,
+        complete,
+        requested_duration_ns: duration.as_nanos().to_string(),
+        logger_mode: "named_system_logger_realtime",
+        readiness: "reader_open; provider readiness not independently established",
+        effective_enable_flags: native.flags,
+        pool_after_open: native.pool,
+        reader_open_qpc: opened.opened_qpc.to_string(),
+        process_trace_entered_qpc: opened.entered_qpc.to_string(),
+        effective_flags_sampled_qpc: native.flags_sampled.to_string(),
+        qpc_frequency_from_open_trace: opened.header_frequency.map(|v| v.to_string()),
+        first_callback_arrival_qpc: drained.first_arrival.map(|v| v.to_string()),
+        first_window_event_qpc: drained.first_in_window.map(|v| v.to_string()),
+        callbacks_in_window: drained.inside,
+        callbacks_outside_window: drained.outside,
+        callbacks_before_configuration: drained.before_initialization,
+        callback_panicked: drained.panicked,
+        stop_requested_qpc: stop
+            .as_ref()
+            .and_then(|s| s.requested)
+            .map(|v| v.to_string()),
+        stop_returned_qpc: stop
+            .as_ref()
+            .and_then(|s| s.returned)
+            .map(|v| v.to_string()),
+        stop_win32_status: stop.as_ref().map(|s| s.code),
+        stop_stats: stop.and_then(|s| s.stats),
+        consumer_drain_win32_status: drained.code,
+        consumer_close_win32_status: close_code,
+        forced_consumer_close: forced_close,
+        cleanup: if cleanup_confirmed {
+            "confirmed"
+        } else {
+            "pending_or_unconfirmed"
+        },
+        trace_file_configured: false,
+    };
+    Ok((output, report))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,5 +870,46 @@ mod tests {
             || panic!("invalid duration must fail before workload"),
         );
         assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn native_deadline_returns_before_blocked_worker_releases_flight() {
+        static TEST_GATE: AtomicBool = AtomicBool::new(false);
+        let flight = Flight::acquire(&TEST_GATE).unwrap();
+        let worker_flight = Arc::clone(&flight);
+        let (release, wait_release) = mpsc::sync_channel(0);
+        let (finished, wait_finished) = mpsc::sync_channel(1);
+        let worker = thread::spawn(move || {
+            wait_release.recv().unwrap();
+            drop(worker_flight);
+            finished.send(()).unwrap();
+        });
+        drop(flight);
+        let deadline = Instant::now() + Duration::from_millis(5);
+        assert_eq!(
+            receive_until(&wait_finished, deadline, "mocked blocked native stop")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(
+            Flight::acquire(&TEST_GATE).err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(Flight::acquire(&TEST_GATE).is_ok());
+    }
+
+    #[test]
+    fn unconfirmed_cleanup_keeps_flight_closed() {
+        static TEST_GATE: AtomicBool = AtomicBool::new(false);
+        let flight = Flight::acquire(&TEST_GATE).unwrap();
+        flight.unconfirmed.store(true, Ordering::Release);
+        drop(flight);
+        assert_eq!(
+            Flight::acquire(&TEST_GATE).err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 }
