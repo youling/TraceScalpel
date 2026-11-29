@@ -48,3 +48,23 @@ jobs:
           if (-not ($survey -match '^test result: ok\. 1 passed;')) {
             throw 'Expected one passing stats-only real-time ETW test'
           }
+      - name: Verify the multi-source ETW survey
+        timeout-minutes: 3
+        env:
+          TRACESCALPEL_SYSTEM_ETW_CONTROL: "1"
+        run: |
+          cargo test --locked --lib owned_idle_system_survey -- --ignored --nocapture --test-threads=1 2>&1 |
+            Tee-Object -Variable control
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not ($control -match '^test result: ok\. 1 passed;')) {
+            throw 'Expected one passing multi-source ETW test'
+          }
+          cargo build --locked --bin tracescalpel-capture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $request = '{"jsonrpc":"2.0","id":1,"method":"camera.survey_idle","params":{"seconds":1,"whole_system":true}}'
+          $response = $request | .\target\debug\tracescalpel-capture.exe --survey | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($response.result.schema_version -ne 'trace_scalpel.system_etw_survey.v1' -or $response.result.session.trace_file_configured -ne $false) {
+            throw "Missing counts-only survey result: $($response | ConvertTo-Json -Depth 5 -Compress)"
+          }
+          Write-Host 'The survey entry point returned an aggregate result without an ETL destination.'
