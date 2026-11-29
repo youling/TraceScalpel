@@ -8,14 +8,15 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use windows_sys::Win32::Foundation::{
-    ERROR_NO_MORE_FILES, FILETIME, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_NO_MORE_FILES, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Diagnostics::Etw::EVENT_RECORD;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
+use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
-    GetProcessIdOfThread, GetProcessTimes, OpenProcess, OpenThread,
+    GetCurrentProcess, GetProcessIdOfThread, GetProcessTimes, OpenProcess, OpenThread,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, THREAD_QUERY_LIMITED_INFORMATION,
     WaitForSingleObject,
 };
@@ -99,22 +100,44 @@ impl Request {
     }
 }
 
-fn creation_time(handle: &OwnedHandle) -> io::Result<u64> {
+fn filetime_value(time: FILETIME) -> u64 {
+    u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime)
+}
+
+fn process_times(handle: HANDLE) -> io::Result<(u64, u64)> {
     let [mut creation, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
     // SAFETY: The handle and all four output values remain valid for the call.
-    if unsafe {
-        GetProcessTimes(
-            handle.as_raw_handle(),
-            &mut creation,
-            &mut exit,
-            &mut kernel,
-            &mut user,
-        )
-    } == 0
-    {
+    if unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(u64::from(creation.dwHighDateTime) << 32 | u64::from(creation.dwLowDateTime))
+    Ok((
+        filetime_value(creation),
+        filetime_value(kernel) + filetime_value(user),
+    ))
+}
+
+struct ResourceSample {
+    cpu_100ns: Option<u64>,
+    working_set_bytes: Option<usize>,
+    lifetime_peak_working_set_bytes: Option<usize>,
+}
+
+fn sample_resources() -> ResourceSample {
+    // SAFETY: GetCurrentProcess returns the current process pseudo handle.
+    let process = unsafe { GetCurrentProcess() };
+    let cpu_100ns = process_times(process).ok().map(|(_, cpu)| cpu);
+    let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    let mut memory = PROCESS_MEMORY_COUNTERS {
+        cb: size,
+        ..Default::default()
+    };
+    // SAFETY: The pseudo handle is valid in this process and memory is writable for size bytes.
+    let measured = unsafe { K32GetProcessMemoryInfo(process, &mut memory, size) } != 0;
+    ResourceSample {
+        cpu_100ns,
+        working_set_bytes: measured.then_some(memory.WorkingSetSize),
+        lifetime_peak_working_set_bytes: measured.then_some(memory.PeakWorkingSetSize),
+    }
 }
 
 fn alive(handle: &OwnedHandle) -> io::Result<bool> {
@@ -140,7 +163,8 @@ fn pin(process: &ProcessRequest) -> io::Result<OwnedHandle> {
     }
     // SAFETY: A non-null OpenProcess result is a new, owned handle.
     let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
-    if process.creation_filetime.parse::<u64>().ok() != Some(creation_time(&handle)?)
+    if process.creation_filetime.parse::<u64>().ok()
+        != Some(process_times(handle.as_raw_handle())?.0)
         || !alive(&handle)?
     {
         return Err(invalid("survey process instance is no longer current"));
@@ -407,6 +431,7 @@ pub(crate) fn run(request: Request) -> io::Result<Value> {
 fn exercise(request: Request, workload: impl FnOnce() -> io::Result<()>) -> io::Result<Value> {
     request.validate()?;
     crate::startup::require_elevation()?;
+    let before = sample_resources();
     let selection = Selection::pin(request.groups)?;
     let (observer, session) = live_collect::collect(
         observe::FLAGS,
@@ -415,7 +440,16 @@ fn exercise(request: Request, workload: impl FnOnce() -> io::Result<()>) -> io::
         Observer::process,
         workload,
     )?;
-    Ok(observer.report(session))
+    let after = sample_resources();
+    let mut report = observer.report(session);
+    report["collector_process_resources"] = json!({
+        "scope": "process_totals_from_before_selection_through_drain",
+        "cpu_100ns_delta": before.cpu_100ns.zip(after.cpu_100ns).and_then(|(start, end)| end.checked_sub(start)),
+        "working_set_bytes_before": before.working_set_bytes,
+        "working_set_bytes_after": after.working_set_bytes,
+        "lifetime_peak_working_set_bytes": after.lifetime_peak_working_set_bytes,
+    });
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -452,7 +486,7 @@ mod tests {
         let own = unsafe { OwnedHandle::from_raw_handle(own) };
         let process = ProcessRequest {
             pid,
-            creation_filetime: creation_time(&own).unwrap().to_string(),
+            creation_filetime: process_times(own.as_raw_handle()).unwrap().0.to_string(),
         };
         let request = Request {
             seconds: 5,
@@ -466,6 +500,23 @@ mod tests {
             crate::fixture::run()
                 .map(|_| ())
                 .map_err(|failure| failure.cause)?;
+            let receiver = std::net::UdpSocket::bind("127.0.0.1:0")?;
+            receiver.set_read_timeout(Some(Duration::from_secs(1)))?;
+            let sender = std::net::UdpSocket::bind("127.0.0.1:0")?;
+            sender.send_to(&[1], receiver.local_addr()?)?;
+            let mut byte = [0];
+            receiver.recv_from(&mut byte)?;
+            assert_eq!(byte, [1]);
+            let system_root = std::env::var_os("SystemRoot").expect("Windows system root");
+            let cmd = std::path::PathBuf::from(system_root)
+                .join("System32")
+                .join("cmd.exe");
+            assert!(
+                std::process::Command::new(cmd)
+                    .args(["/d", "/q", "/c", "exit", "0"])
+                    .status()?
+                    .success()
+            );
             std::thread::spawn(|| {})
                 .join()
                 .expect("fixture thread exits normally");
@@ -477,6 +528,8 @@ mod tests {
         let group = &report["groups"][0];
         assert_eq!(report["session"]["complete"], true);
         assert_eq!(report["session"]["trace_file_configured"], false);
+        assert!(report["collector_process_resources"]["cpu_100ns_delta"].is_u64());
+        assert!(report["collector_process_resources"]["working_set_bytes_after"].is_u64());
         assert_eq!(group["window_status"], "instances_stable");
         assert!(number(&group["initial_threads_pinned"]) > 0);
         assert_eq!(
@@ -497,6 +550,14 @@ mod tests {
         assert!(
             source_count(aggregate, "tcp") > 0,
             "owned loopback attributed"
+        );
+        assert!(
+            source_count(aggregate, "udp") > 0,
+            "owned datagrams attributed"
+        );
+        assert!(
+            source_count(&report["whole_system"], "process") > 0,
+            "owned child launch visible in system scope"
         );
         assert!(
             source_count(aggregate, "thread") > 0,
