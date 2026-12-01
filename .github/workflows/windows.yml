@@ -79,3 +79,14 @@ jobs:
           if (-not ($ordinary -match '^test result: ok\. 1 passed;')) {
             throw 'Expected exactly one ordinary ETW control test'
           }
+      - name: Compare ETW file activity profiles
+        timeout-minutes: 3
+        env:
+          TRACESCALPEL_FILE_PROFILE_CONTROL: "1"
+        run: |
+          cargo test --locked --lib etw::live_survey::file_profile_control::owned_file_profile_comparison -- --exact --ignored --nocapture 2>&1 |
+            Tee-Object -Variable fileControl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not ($fileControl -match '^test result: ok\. 1 passed;')) {
+            throw 'Expected exactly one ETW file activity comparison'
+          }
