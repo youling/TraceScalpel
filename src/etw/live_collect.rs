@@ -18,7 +18,6 @@ use windows_sys::Win32::System::Diagnostics::Etw::{
 };
 
 const BUFFER_KIB: u32 = 16;
-const BUFFER_COUNT: u32 = 128;
 const MAX_POOL_KIB: u64 = 8 * 1024;
 const SETUP_LIMIT: Duration = Duration::from_secs(5);
 const ARMING_LEAD: Duration = Duration::from_millis(250);
@@ -27,6 +26,15 @@ const DRAIN_GRACE: Duration = Duration::from_secs(3);
 const CLOSE_GRACE: Duration = Duration::from_millis(500);
 
 static CAPTURE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy)]
+pub(super) struct BufferPool(u32);
+
+impl BufferPool {
+    pub(super) const STANDARD: Self = Self(128);
+    #[cfg(test)]
+    pub(super) const WIDER: Self = Self(256);
+}
 
 struct Flight {
     gate: &'static AtomicBool,
@@ -152,8 +160,8 @@ fn session_properties(guid: GUID) -> TraceProperties {
     p.properties.MaximumFileSize = 0;
     p.properties.FlushTimer = 1;
     p.properties.BufferSize = BUFFER_KIB;
-    p.properties.MinimumBuffers = BUFFER_COUNT;
-    p.properties.MaximumBuffers = BUFFER_COUNT;
+    p.properties.MinimumBuffers = BufferPool::STANDARD.0;
+    p.properties.MaximumBuffers = BufferPool::STANDARD.0;
     p
 }
 
@@ -186,10 +194,12 @@ struct LiveSession {
 }
 
 impl LiveSession {
-    fn start(flight: Arc<Flight>) -> io::Result<Self> {
+    fn start(flight: Arc<Flight>, buffers: BufferPool) -> io::Result<Self> {
         let guid = new_guid()?;
         let name = session_name(&guid);
         let mut properties = session_properties(guid);
+        properties.properties.MinimumBuffers = buffers.0;
+        properties.properties.MaximumBuffers = buffers.0;
         let mut handle = CONTROLTRACE_HANDLE::default();
         // SAFETY: The unique terminated name and complete properties allocation live for the call.
         let status =
@@ -560,7 +570,8 @@ fn arm_native(session: SessionId, flags: u32) -> io::Result<NativeArmed> {
     let mut p = session_properties(session.guid);
     win_status(session.control(&mut p, EVENT_TRACE_CONTROL_QUERY))?;
     let flags_sampled = qpc()?;
-    if p.properties.EnableFlags & flags != flags || !Pool::from_native(&p.properties).within_limit()
+    if p.properties.EnableFlags & !EVENT_TRACE_FLAG_NO_SYSCONFIG != flags
+        || !Pool::from_native(&p.properties).within_limit()
     {
         return Err(io::Error::other(
             "effective ETW settings differ from requested scope or budget",
@@ -581,7 +592,11 @@ struct Controller {
 }
 
 impl Controller {
-    fn start(flight: Arc<Flight>, startup_deadline: Instant) -> io::Result<Self> {
+    fn start(
+        flight: Arc<Flight>,
+        startup_deadline: Instant,
+        buffers: BufferPool,
+    ) -> io::Result<Self> {
         let (command, commands) = mpsc::channel();
         let (starting, started) = mpsc::sync_channel(1);
         let (arming, armed) = mpsc::sync_channel(1);
@@ -589,7 +604,7 @@ impl Controller {
         thread::Builder::new()
             .name("tracescalpel-etw-session".into())
             .spawn(move || {
-                let mut session = match LiveSession::start(flight) {
+                let mut session = match LiveSession::start(flight, buffers) {
                     Ok(session) => session,
                     Err(error) => {
                         let _ = starting.send(Err(error));
@@ -676,6 +691,7 @@ fn arm<O>(
 pub(super) fn collect<O: Send + 'static>(
     flags: u32,
     duration: Duration,
+    buffers: BufferPool,
     initialize: impl FnOnce(Window) -> io::Result<O>,
     observe: fn(&mut O, &EVENT_RECORD),
     workload: impl FnOnce() -> io::Result<()>,
@@ -689,7 +705,7 @@ pub(super) fn collect<O: Send + 'static>(
     let frequency = frequency()?;
     let flight = Flight::acquire(&CAPTURE_IN_FLIGHT)?;
     let startup_deadline = Instant::now() + SETUP_LIMIT;
-    let controller = Controller::start(Arc::clone(&flight), startup_deadline)?;
+    let controller = Controller::start(Arc::clone(&flight), startup_deadline, buffers)?;
     let name = receive_until(&controller.started, startup_deadline, "session start")??;
     let (configure, configured) = mpsc::sync_channel(1);
     let consumer = Consumer::start(flight, name, configured, observe)?;
@@ -867,6 +883,7 @@ mod tests {
         let result = collect(
             0,
             Duration::ZERO,
+            BufferPool::STANDARD,
             |_| panic!("invalid duration must fail before initialization"),
             |_: &mut (), _| {},
             || panic!("invalid duration must fail before workload"),

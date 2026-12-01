@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use windows_sys::Win32::Foundation::{
     ERROR_NO_MORE_FILES, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
-use windows_sys::Win32::System::Diagnostics::Etw::EVENT_RECORD;
+use windows_sys::Win32::System::Diagnostics::Etw::{EVENT_RECORD, EVENT_TRACE_FLAG_FILE_IO};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
@@ -31,6 +31,25 @@ pub(crate) struct Request {
     whole_system: bool,
     #[serde(default)]
     groups: Vec<GroupRequest>,
+    #[serde(default)]
+    file_activity: FileActivity,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum FileActivity {
+    #[default]
+    Full,
+    Initiation,
+}
+
+impl FileActivity {
+    fn flags(self) -> u32 {
+        match self {
+            Self::Full => observe::FLAGS,
+            Self::Initiation => observe::FLAGS & !EVENT_TRACE_FLAG_FILE_IO,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -425,18 +444,23 @@ impl Observer {
 }
 
 pub(crate) fn run(request: Request) -> io::Result<Value> {
-    exercise(request, || Ok(()))
+    exercise(request, live_collect::BufferPool::STANDARD, || Ok(()))
 }
 
-fn exercise(request: Request, workload: impl FnOnce() -> io::Result<()>) -> io::Result<Value> {
+fn exercise(
+    request: Request,
+    buffers: live_collect::BufferPool,
+    workload: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Value> {
     request.validate()?;
     crate::startup::require_elevation()?;
     let before = sample_resources();
     let clock_before = crate::timebase::sample().ok();
     let selection = Selection::pin(request.groups)?;
     let (observer, session) = live_collect::collect(
-        observe::FLAGS,
+        request.file_activity.flags(),
         Duration::from_secs(u64::from(request.seconds)),
+        buffers,
         |window| Observer::new(window, selection),
         Observer::process,
         workload,
@@ -444,6 +468,7 @@ fn exercise(request: Request, workload: impl FnOnce() -> io::Result<()>) -> io::
     let after = sample_resources();
     let clock_after = crate::timebase::sample().ok();
     let mut report = observer.report(session);
+    report["file_activity"] = json!(request.file_activity);
     report["clock_anchors"] = json!({"before_selection": clock_before, "after_drain": clock_after});
     report["collector_process_resources"] = json!({
         "scope": "process_totals_from_before_selection_through_drain",
@@ -458,6 +483,21 @@ fn exercise(request: Request, workload: impl FnOnce() -> io::Result<()>) -> io::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_activity_is_additive_and_removes_only_the_completion_flag() {
+        let request: Request =
+            serde_json::from_value(json!({"seconds": 1, "whole_system": true})).unwrap();
+        assert_eq!(request.file_activity, FileActivity::Full);
+        let initiation: Request = serde_json::from_value(
+            json!({"seconds": 1, "whole_system": true, "file_activity": "initiation"}),
+        )
+        .unwrap();
+        assert_eq!(
+            request.file_activity.flags() ^ initiation.file_activity.flags(),
+            EVENT_TRACE_FLAG_FILE_IO
+        );
+    }
 
     #[test]
     fn rejects_duplicate_pids_and_implicit_system_scope() {
@@ -494,12 +534,13 @@ mod tests {
         let request = Request {
             seconds: 5,
             whole_system: true,
+            file_activity: FileActivity::Full,
             groups: vec![GroupRequest {
                 name: "fixture".into(),
                 processes: vec![process],
             }],
         };
-        let report = exercise(request, || {
+        let report = exercise(request, live_collect::BufferPool::STANDARD, || {
             crate::fixture::run()
                 .map(|_| ())
                 .map_err(|failure| failure.cause)?;
@@ -573,6 +614,7 @@ mod tests {
         let repeated = run(Request {
             seconds: 1,
             whole_system: true,
+            file_activity: FileActivity::Full,
             groups: Vec::new(),
         })
         .expect("a completed capture releases the same process to survey again");

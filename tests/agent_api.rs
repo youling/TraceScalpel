@@ -107,6 +107,14 @@ fn stdio_protocol_and_owned_fixture_end_to_end() {
     assert_eq!(capabilities["runtime"]["arch"], std::env::consts::ARCH);
     assert_eq!(capabilities["runtime"]["mode"], "full");
     assert!(capabilities["runtime"]["token_elevated"].is_boolean());
+    assert_eq!(
+        capabilities["system_survey"]["default_file_activity"],
+        "full"
+    );
+    assert_eq!(
+        capabilities["system_survey"]["file_activity_profiles"],
+        json!(["full", "initiation"])
+    );
     assert!(
         rows[4]["result"]["methods"]
             .as_array()

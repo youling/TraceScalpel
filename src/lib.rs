@@ -206,7 +206,8 @@ fn handle(line: &[u8], survey_only: bool) -> Option<Value> {
                 "evidence_root_env": (!survey_only).then_some("TRACESCALPEL_EVIDENCE_DIR"),
                 "transport": "JSON-RPC 2.0 over stdio, one request per line",
                 "max_request_bytes": MAX_LINE_BYTES,
-                "system_survey": {"aggregate_only": true, "requires_elevation": true, "maximum_seconds": 120},
+                "system_survey": {"aggregate_only": true, "requires_elevation": true, "maximum_seconds": 120,
+                    "file_activity_profiles": ["full", "initiation"], "default_file_activity": "full"},
                 "limitations": [
                     "Single requests only; batch requests are unsupported",
                     "Persistent captures support only owned fixtures",
