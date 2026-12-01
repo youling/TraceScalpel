@@ -68,3 +68,14 @@ jobs:
             throw "Missing counts-only survey result: $($response | ConvertTo-Json -Depth 5 -Compress)"
           }
           Write-Host 'The survey entry point returned an aggregate result without an ETL destination.'
+      - name: Verify the ordinary ETW process provider control
+        timeout-minutes: 3
+        env:
+          TRACESCALPEL_ORDINARY_ETW_CONTROL: "1"
+        run: |
+          cargo test --locked --lib etw::system_probe::ordinary::owned_ordinary_realtime_process_control -- --ignored --exact --nocapture 2>&1 |
+            Tee-Object -Variable ordinary
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not ($ordinary -match '^test result: ok\. 1 passed;')) {
+            throw 'Expected exactly one ordinary ETW control test'
+          }
