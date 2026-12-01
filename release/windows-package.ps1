@@ -1,0 +1,120 @@
+param(
+    [string]$ArtifactDirectory,
+    [switch]$Offline
+)
+
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$project = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+$platform = 'x86_64-pc-windows-msvc'
+$compilerOptions = "target.$platform.rustflags=['-C','target-feature=+crt-static']"
+$cargoOptions = @('--locked')
+if ($Offline) { $cargoOptions += '--offline' }
+
+function File-Digest([string]$Path) {
+    (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+Push-Location -LiteralPath $project
+try {
+    if (git status --porcelain) { throw 'Build the package from a clean checkout.' }
+    $commit = git rev-parse HEAD
+    $metadata = cargo metadata @cargoOptions --format-version 1 --filter-platform $platform | ConvertFrom-Json
+    $workspace = $metadata.packages | Where-Object id -eq $metadata.resolve.root
+    if (!$ArtifactDirectory) { $ArtifactDirectory = Join-Path $metadata.target_directory 'dist' }
+    $destination = [IO.Directory]::CreateDirectory($ArtifactDirectory).FullName
+    $name = "TraceScalpel-$($workspace.version)-windows-x64-$($commit.Substring(0, 12))"
+    $zip = Join-Path $destination "$name.zip"
+    $hashFile = "$zip.sha256"
+    $stage = Join-Path $destination "$name-stage"
+    $extracted = Join-Path $destination "$name-extracted"
+    foreach ($path in @($zip, $hashFile, $stage, $extracted)) {
+        if (Test-Path -LiteralPath $path) { throw "Package path already exists: $path" }
+    }
+
+    cargo build @cargoOptions --config $compilerOptions --target $platform --release --bins | Out-Host
+    $output = Join-Path $metadata.target_directory "$platform/release"
+    [IO.Directory]::CreateDirectory($stage) | Out-Null
+    $documents = [IO.Directory]::CreateDirectory((Join-Path $stage 'docs')).FullName
+    foreach ($file in @('LICENSE', 'Cargo.lock', 'rust-toolchain.toml')) {
+        Copy-Item -LiteralPath $file -Destination $stage
+    }
+    foreach ($file in @('AGENT-API.md', 'WINDOWS-MVP.md', 'WINDOWS-DISTRIBUTION.md')) {
+        Copy-Item -LiteralPath (Join-Path 'docs' $file) -Destination $documents
+    }
+
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+    $dumpbin = & $vswhere -latest -products '*' -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' |
+        Select-Object -First 1
+    if (!$dumpbin) { throw 'The MSVC x64 dumpbin tool is required for the import receipt.' }
+    $binaries = foreach ($nameOfExe in @('tracescalpel.exe', 'tracescalpel-capture.exe')) {
+        $source = Join-Path $output $nameOfExe
+        $imports = @(& $dumpbin /nologo /dependents $source | ForEach-Object {
+            if ($_ -match '^\s{4}([^\s]+\.dll)\s*$') { $Matches[1] }
+        })
+        if ($imports.Count -eq 0 -or ($imports -match '^(vcruntime|msvcp|concrt|vcomp)')) {
+            throw "Unexpected runtime imports for $nameOfExe."
+        }
+        Copy-Item -LiteralPath $source -Destination $stage
+        [ordered]@{file = $nameOfExe; sha256 = File-Digest $source; imports = $imports}
+    }
+
+    $notices = [IO.Directory]::CreateDirectory((Join-Path $stage 'third-party')).FullName
+    $sqliteRelease = $null
+    $dependencies = foreach ($pkg in ($metadata.packages | Where-Object source | Sort-Object name, version)) {
+        $pkgDir = Split-Path -Parent $pkg.manifest_path
+        $pkgNotices = @(Get-ChildItem -LiteralPath $pkgDir -File |
+            Where-Object Name -Match '^(LICENSE|COPYING|NOTICE|UNLICENSE)')
+        if ($pkgNotices.Count -eq 0) { throw "Missing notices for $($pkg.name) $($pkg.version)." }
+        $group = [IO.Directory]::CreateDirectory((Join-Path $notices "$($pkg.name)-$($pkg.version)")).FullName
+        foreach ($file in $pkgNotices) {
+            Copy-Item -LiteralPath $file.FullName -Destination $group
+        }
+        if ($pkg.name -eq 'libsqlite3-sys') {
+            $sqliteHeader = Join-Path $pkgDir 'sqlite3/sqlite3.h'
+            $line = Select-String -LiteralPath $sqliteHeader -Pattern '^#define SQLITE_VERSION\s+"([^"]+)"$' |
+                Select-Object -First 1
+            $sqliteRelease = $line.Matches[0].Groups[1].Value
+        }
+        [ordered]@{name = $pkg.name; version = $pkg.version; license = $pkg.license}
+    }
+    if (!$sqliteRelease) { throw 'The bundled SQLite version was not resolved.' }
+    $rustNoticeDir = [IO.Directory]::CreateDirectory((Join-Path $notices 'rust-standard-library')).FullName
+    $rustDocs = Join-Path (rustc --print sysroot) 'share/doc/rust'
+    Copy-Item -LiteralPath (Join-Path $rustDocs 'COPYRIGHT-library.html') -Destination $rustNoticeDir
+    Copy-Item -LiteralPath (Join-Path $rustDocs 'licenses') -Destination $rustNoticeDir -Recurse
+
+    $receipt = [ordered]@{
+        schema_version = 'tracescalpel.windows-package.v1'
+        version = $workspace.version
+        source_commit = $commit
+        target = $platform
+        rust = @(rustc --version --verbose)
+        cargo_lock_sha256 = File-Digest (Join-Path $stage 'Cargo.lock')
+        static_c_runtime_requested = $true
+        binaries = $binaries
+        cargo_dependencies = $dependencies
+        sqlite = @{version = $sqliteRelease; upstream_notice = 'https://sqlite.org/copyright.html'}
+    }
+    $receipt | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $stage 'package.json') -Encoding utf8
+    $inventory = foreach ($file in (Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullName)) {
+        $relative = [IO.Path]::GetRelativePath($stage, $file.FullName).Replace('\', '/')
+        "$(File-Digest $file.FullName)  $relative"
+    }
+    $inventory | Set-Content -LiteralPath (Join-Path $stage 'SHA256SUMS.txt') -Encoding ascii
+    Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
+    Expand-Archive -LiteralPath $zip -DestinationPath $extracted
+    foreach ($entry in $inventory) {
+        $expected, $relative = $entry -split '  ', 2
+        if ((File-Digest (Join-Path $extracted $relative)) -cne $expected) {
+            throw "Extracted digest differs for $relative."
+        }
+    }
+    $zipDigest = File-Digest $zip
+    "$zipDigest  $([IO.Path]::GetFileName($zip))" | Set-Content -LiteralPath $hashFile -Encoding ascii
+    [ordered]@{zip = $zip; sha256 = $zipDigest; extracted = $extracted; source_commit = $commit} |
+        ConvertTo-Json -Compress
+}
+finally {
+    Pop-Location
+}

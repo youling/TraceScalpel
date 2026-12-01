@@ -56,6 +56,7 @@ for the API, local clock contract, and comparison measurements.
 ## Design and verification
 
 - [Architecture and evidence flow](docs/ARCHITECTURE.md)
+- [Windows x64 package and recovery](docs/WINDOWS-DISTRIBUTION.md)
 - [Tracing tool and licensing research](docs/RESEARCH.md)
 - [Windows capture, clocks and agent protocol research](docs/WINDOWS-FRONTIER.md)
 - [Burst handling and local storage research](docs/BURST-STORAGE.md)
