@@ -64,7 +64,7 @@ jobs:
           $request = '{"jsonrpc":"2.0","id":1,"method":"camera.survey_idle","params":{"seconds":1,"whole_system":true}}'
           $response = $request | .\target\debug\tracescalpel-capture.exe --survey | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($response.result.schema_version -ne 'trace_scalpel.system_etw_survey.v1' -or $response.result.session.trace_file_configured -ne $false) {
+          if ($response.result.schema_version -ne 'trace_scalpel.system_etw_survey.v1' -or $response.result.file_activity -ne 'full' -or $response.result.session.trace_file_configured -ne $false) {
             throw "Missing counts-only survey result: $($response | ConvertTo-Json -Depth 5 -Compress)"
           }
           Write-Host 'The survey entry point returned an aggregate result without an ETL destination.'
@@ -90,3 +90,10 @@ jobs:
           if (-not ($fileControl -match '^test result: ok\. 1 passed;')) {
             throw 'Expected exactly one ETW file activity comparison'
           }
+          $request = '{"jsonrpc":"2.0","id":"file-profile","method":"camera.survey_idle","params":{"seconds":1,"whole_system":true,"file_activity":"initiation"}}'
+          $response = $request | .\target\debug\tracescalpel-capture.exe --survey | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($response.id -ne 'file-profile' -or $response.result.file_activity -ne 'initiation' -or $response.result.session.complete -ne $true -or ($response.result.session.effective_enable_flags -band 0x02000000) -ne 0) {
+            throw "Missing initiation profile response: $($response | ConvertTo-Json -Depth 5 -Compress)"
+          }
+          Write-Host 'The Agent API selected initiation and Windows excluded file completion.'
