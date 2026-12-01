@@ -111,3 +111,27 @@ jobs:
           cargo build --locked --bins
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./validation/target_recording.ps1
+  portable:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: test
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Build portable Windows x64 package and verify extracted files
+        run: |
+          $result = ./release/windows-package.ps1 -ArtifactDirectory (Join-Path $env:RUNNER_TEMP 'tracescalpel-dist') |
+            ConvertFrom-Json
+          if ($result.source_commit -ne (git rev-parse HEAD)) { throw 'Package source identity mismatch' }
+          ./validation/target_recording.ps1 -BinaryDirectory $result.extracted
+          Write-Host "Package commit $($result.source_commit), ZIP SHA-256 $($result.sha256)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TraceScalpel-windows-x64
+          path: |
+            ${{ runner.temp }}/tracescalpel-dist/*.zip
+            ${{ runner.temp }}/tracescalpel-dist/*.zip.sha256
+          if-no-files-found: error
