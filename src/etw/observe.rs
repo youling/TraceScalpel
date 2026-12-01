@@ -3,8 +3,10 @@
 //! Read numeric process or thread identity and, for supported FileIo opens, a
 //! local named-pipe namespace prefix. All payload access is callback-scoped.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ptr::null;
 
+use serde::Serialize;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::System::Diagnostics::Etw::{
     ALPCGuid, DiskIoGuid, EVENT_HEADER_FLAG_32_BIT_HEADER, EVENT_HEADER_FLAG_64_BIT_HEADER,
@@ -122,13 +124,38 @@ fn named_pipe_open(event: &EVENT_RECORD) -> bool {
     property(event, w!("OpenPath"), &mut path).is_some_and(|count| has_pipe_prefix(&path[..count]))
 }
 
+pub(super) const MAX_OPEN_PATH_UTF16_UNITS: usize = 512;
+
+/// Read only the owner field of a classic FileIo_Create v3 event.
+pub(super) fn file_open_tid(event: &EVENT_RECORD) -> Option<u32> {
+    named_id(event, w!("TTID"), true)
+}
+
+fn decode_open_path(bytes: &[u8]) -> Option<String> {
+    let (units, tail) = bytes.as_chunks::<2>();
+    let (last, path) = units.split_last()?;
+    if !tail.is_empty() || path.is_empty() || *last != [0, 0] || path.contains(&[0, 0]) {
+        return None;
+    }
+    char::decode_utf16(path.iter().copied().map(u16::from_le_bytes))
+        .collect::<Result<_, _>>()
+        .ok()
+}
+
+/// Read only OpenPath from an already attributed classic FileIo_Create v3 event.
+pub(super) fn file_open_path(event: &EVENT_RECORD) -> Option<String> {
+    let mut path = [0; (MAX_OPEN_PATH_UTF16_UNITS + 1) * 2];
+    let length = property(event, w!("OpenPath"), &mut path)?;
+    decode_open_path(&path[..length])
+}
+
 // All documented v2 TCP/UDP send/receive/connection classes put fixed-width
 // UInt32 PID first, in both IPv4 and IPv6. Opcode 17 (Fail) has no PID.
 // https://learn.microsoft.com/en-us/windows/win32/etw/tcpip
 // https://learn.microsoft.com/en-us/windows/win32/etw/udpip
 // https://learn.microsoft.com/en-us/windows/win32/etw/tcpip-typegroup3
 // https://learn.microsoft.com/en-us/windows/win32/etw/udpip-typegroup2
-fn network_pid(event: &EVENT_RECORD) -> Option<u32> {
+pub(super) fn network_pid(event: &EVENT_RECORD) -> Option<u32> {
     let header = &event.EventHeader;
     let descriptor = header.EventDescriptor;
     if descriptor.Version != 2
@@ -146,6 +173,53 @@ fn network_pid(event: &EVENT_RECORD) -> Option<u32> {
     // This fixed UInt32 has no pointer-width dependency and can be unaligned.
     let pid = u32::from_le(unsafe { event.UserData.cast::<u32>().read_unaligned() });
     valid_id(pid)
+}
+
+#[derive(Serialize)]
+pub(super) struct NetworkMetadata {
+    reported_size_bytes: u32,
+    source_address: IpAddr,
+    source_port: u16,
+    destination_address: IpAddr,
+    destination_port: u16,
+}
+
+// Read only the v2 fields shared by the supported TCP/UDP opcodes after PID attribution.
+// See the Microsoft MOF classes above and the KernelTraceEventParser implementations:
+// https://github.com/microsoft/perfview/blob/main/src/TraceEvent/Parsers/KernelTraceEventParser.cs
+pub(super) fn network_metadata(event: &EVENT_RECORD) -> Option<NetworkMetadata> {
+    let ipv6 = event.EventHeader.EventDescriptor.Opcode >= 26;
+    let length = if ipv6 { 44 } else { 20 };
+    if usize::from(event.UserDataLength) < length || event.UserData.is_null() {
+        return None;
+    }
+    // SAFETY: The ETW callback owns the readable payload for UserDataLength bytes.
+    // Only the documented fixed-width prefix is read; all optional tail fields are ignored.
+    let bytes = unsafe { std::slice::from_raw_parts(event.UserData.cast::<u8>(), length) };
+    let (destination_address, source_address, ports) = if ipv6 {
+        let destination: [u8; 16] = bytes[8..24].try_into().ok()?;
+        let source: [u8; 16] = bytes[24..40].try_into().ok()?;
+        (
+            Ipv6Addr::from(destination).into(),
+            Ipv6Addr::from(source).into(),
+            &bytes[40..],
+        )
+    } else {
+        let destination: [u8; 4] = bytes[8..12].try_into().ok()?;
+        let source: [u8; 4] = bytes[12..16].try_into().ok()?;
+        (
+            Ipv4Addr::from(destination).into(),
+            Ipv4Addr::from(source).into(),
+            &bytes[16..],
+        )
+    };
+    Some(NetworkMetadata {
+        reported_size_bytes: u32::from_le_bytes(bytes[4..8].try_into().ok()?),
+        source_address,
+        source_port: u16::from_be_bytes(ports[2..4].try_into().ok()?),
+        destination_address,
+        destination_port: u16::from_be_bytes(ports[..2].try_into().ok()?),
+    })
 }
 
 /// Classify only documented classic records supplied while the ETW callback is active.
@@ -312,5 +386,49 @@ mod tests {
             r"\Device\HarddiskVolume1\pipe\fixture"
         )));
         assert!(!has_pipe_prefix(&utf16(r"\fixture")));
+    }
+
+    #[test]
+    fn open_path_requires_strict_null_terminated_utf16() {
+        let path = r"\Device\HarddiskVolume1\例";
+        let mut bytes: Vec<_> = path
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(decode_open_path(&bytes).as_deref(), Some(path));
+        bytes.pop();
+        assert!(decode_open_path(&bytes).is_none());
+        assert!(decode_open_path(&[b'x', 0, 0, 0, b'y', 0, 0, 0]).is_none());
+        assert!(decode_open_path(&[0, 0xd8, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn ipv6_metadata_reads_only_the_fixed_known_fields() {
+        let mut bytes = [0; 48];
+        bytes[..4].copy_from_slice(&14u32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&11u32.to_le_bytes());
+        bytes[8..24].copy_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        bytes[24..40].copy_from_slice(&"2001:db8::5".parse::<Ipv6Addr>().unwrap().octets());
+        bytes[40..42].copy_from_slice(&53u16.to_be_bytes());
+        bytes[42..44].copy_from_slice(&5000u16.to_be_bytes());
+        bytes[44..].copy_from_slice(b"tail");
+        let mut event = record(UdpIpGuid, 26, 2, &mut bytes);
+        let metadata = network_metadata(&event).unwrap();
+        assert_eq!(
+            metadata.source_address,
+            "2001:db8::5".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            metadata.destination_address,
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        );
+        assert_eq!(
+            (metadata.source_port, metadata.destination_port),
+            (5000, 53)
+        );
+        assert_eq!(metadata.reported_size_bytes, 11);
+        event.UserDataLength = 43;
+        assert!(network_metadata(&event).is_none());
     }
 }

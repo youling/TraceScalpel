@@ -119,3 +119,32 @@ Windows CI 另用普通具名实时会话验证 `Microsoft-Windows-Kernel-Proces
 `camera.survey_idle` 可选 `params.file_activity`。默认 `full` 请求文件操作起始和结束。`initiation` 在 ETW 会话层清除 `EVENT_TRACE_FLAG_FILE_IO`，保留 `EVENT_TRACE_FLAG_FILE_IO_INIT` 及同一套其余 flags。后者适合摸底文件操作的起始活动，结束状态与实际完成字节需要 `FileIo_OpEnd`。结果回显所选档位和系统报告的实际 flags。 [ETW 文件 flags](https://learn.microsoft.com/en-us/windows/win32/api/evntrace/ns-evntrace-event_trace_properties) · [FileIo_OpEnd](https://learn.microsoft.com/en-us/windows/win32/etw/fileio-opend)
 
 隔离 Windows 对照在同一负载下依次运行 `full` 2 MiB、`initiation` 2 MiB、`initiation` 4 MiB。比较核对过的自有文件创建、读、写，系统 OpEnd 计数、峰值、进程 CPU 时间和原生丢失。配置对照用于判断实际覆盖与减载，生产缓冲预设仍为 2 MiB。
+
+## 目标实例短窗录制
+
+在提升权限的独立进程中运行 `tracescalpel-capture.exe`。设置 `TRACESCALPEL_EVIDENCE_DIR` 指向已有私有目录。下面以 PowerShell 调用者自身为观测对象，录制 5 秒 UDP 元数据，最多保留 128 条。要测正控，在该窗口内让所选实例执行已知活动。
+
+```powershell
+$instance = Get-Process -Id $PID
+$request = @{
+  jsonrpc = '2.0'
+  id = 'capture-1'
+  method = 'camera.record_target'
+  params = @{
+    backend = 'sqlite'
+    capture = @{
+      seconds = 5
+      processes = @(@{pid = $instance.Id; creation_filetime = $instance.StartTime.ToFileTimeUtc().ToString()})
+      event_kinds = @('udp')
+      max_rows = 128
+    }
+  }
+}
+$request | ConvertTo-Json -Depth 8 -Compress | .\tracescalpel-capture.exe
+```
+
+每次录制指定 1–60 秒、1–64 个不同进程实例、1–8,192 条保留上限，以及 `file_open`、`tcp`、`udp` 中至少一种。含 `file_open` 的请求另提供 1–8 个已授权的 NT 目录前缀 `file_path_prefixes`，每项最多 512 UTF-8 字节。匹配使用 ETW `OpenPath` 的原始拼写和路径组件边界。调用者可用 `GetFinalPathNameByHandleW(VOLUME_NAME_NT)` 获取参考拼写，覆盖还取决于 ETW 报告的实际路径。文件行归属使用开窗前已固定的发起线程。网络行按来源事件的主体 PID 归属。文件来源为经典 FileIo Create v3。网络来源为经典 TCP/IP 与 UDP/IP v2 中有主体 PID 和端点字段的 IPv4/IPv6 事件。 [文件打开事件](https://learn.microsoft.com/en-us/windows/win32/etw/fileio-create) · [NT 路径查询](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew) · [TCP 事件](https://learn.microsoft.com/en-us/windows/win32/etw/tcpip) · [UDP 事件](https://learn.microsoft.com/en-us/windows/win32/etw/udpip)
+
+采集实时过滤，选中的行进入有界内存。保留详情最多 2 MiB，单条最多 4,095 字节。会话停止和排空后，录制将保留行、数据库索引和采集回执一起封存。清单中的 `source: "etw_target"` 和 `retained_metadata` 指向筛选后的 `source.jsonl`。索引结果的 `locator` 指向该文件的摘要和保留行序号。`etw_receipt.json` 记录 ETW 会话开关、丢失和清理状态，以及过滤、解码和预算计数。
+
+用普通权限的 `tracescalpel.exe` 向同一个证据目录调用 `camera.verify_capture` 和 `camera.query_events`。查询按 `capture_id`、可选 PID 和 QPC [起点, 终点) 分页。查询未选中的 PID 时返回 `outside_scope`。观测范围和丢失情况由回执提供，其中 `unobserved_event_kinds` 列出没有任何保留行的请求事件类。断电前尚在内存中的短窗记录会丢失。保留时长、磁盘空间与更多事件类分别验证。

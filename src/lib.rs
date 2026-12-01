@@ -111,6 +111,20 @@ fn survey_response(id: Value, params: Option<&&RawValue>) -> Value {
 }
 
 fn survey_error_response(id: Value, failure: &io::Error) -> Value {
+    live_capture_error_response(id, failure, "System survey unavailable")
+}
+
+fn target_record_response(id: Value, params: Option<&&RawValue>) -> Value {
+    let Some(request) = params.and_then(|value| serde_json::from_str(value.get()).ok()) else {
+        return error(id, -32602, "Invalid target recording parameters");
+    };
+    match evidence::record_target(request) {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Err(failure) => live_capture_error_response(id, &failure, "Target recording failed"),
+    }
+}
+
+fn live_capture_error_response(id: Value, failure: &io::Error, message: &str) -> Value {
     let start_failure = failure
         .get_ref()
         .and_then(|source| source.downcast_ref::<etw::session_capacity::StartFailure>());
@@ -125,7 +139,7 @@ fn survey_error_response(id: Value, failure: &io::Error) -> Value {
     json!({
         "jsonrpc": "2.0", "id": id, "error": {
             "code": if start_failure.is_none() && failure.kind() == io::ErrorKind::InvalidInput { -32602 } else { -32011 },
-            "message": "System survey unavailable",
+            "message": message,
             "data": data,
         }
     })
@@ -199,7 +213,8 @@ fn handle(line: &[u8], survey_only: bool) -> Option<Value> {
                     "camera.capabilities", "camera.survey_idle"
                 ][..] } else { &[
                     "camera.capabilities", "camera.run_fixture", "camera.record_fixture",
-                    "camera.verify_capture", "camera.query_events", "camera.inspect_storage", "camera.survey_idle"
+                    "camera.verify_capture", "camera.query_events", "camera.inspect_storage",
+                    "camera.survey_idle", "camera.record_target"
                 ][..] },
                 "storage_backends": if survey_only { &[][..] } else { &["sqlite", "segments", "redb"][..] },
                 "fixture_sources": if survey_only { &[][..] } else { &["fixture_self_report", "etw_owned"][..] },
@@ -208,9 +223,14 @@ fn handle(line: &[u8], survey_only: bool) -> Option<Value> {
                 "max_request_bytes": MAX_LINE_BYTES,
                 "system_survey": {"aggregate_only": true, "requires_elevation": true, "maximum_seconds": 120,
                     "file_activity_profiles": ["full", "initiation"], "default_file_activity": "full"},
+                "target_recording": (!survey_only).then(|| json!({
+                    "requires_elevation": true,
+                    "event_kinds": ["file_open", "tcp", "udp"],
+                    "source": "etw_target"
+                })),
                 "limitations": [
                     "Single requests only; batch requests are unsupported",
-                    "Persistent captures support only owned fixtures",
+                    "Live recording requires explicit process instances and event kinds",
                     "No shell execution or socket transport"
                 ],
             }
@@ -251,8 +271,9 @@ fn handle(line: &[u8], survey_only: bool) -> Option<Value> {
             startup::inspect().and_then(|status| Ok(serde_json::to_value(status)?)),
         ),
         ("camera.inspect_storage", false) => error(id, -32602, "Invalid params"),
-        ("camera.survey_idle", _) if !respond => return None,
+        ("camera.survey_idle" | "camera.record_target", _) if !respond => return None,
         ("camera.survey_idle", _) => survey_response(id, object.get("params")),
+        ("camera.record_target", _) => target_record_response(id, object.get("params")),
         _ => error(id, -32601, "Method not found"),
     };
     respond.then_some(response)

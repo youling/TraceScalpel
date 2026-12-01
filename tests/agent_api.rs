@@ -74,6 +74,11 @@ fn stdio_protocol_and_owned_fixture_end_to_end() {
     for _ in 0..2 {
         writeln!(input, "{notification}").unwrap();
     }
+    writeln!(
+        input,
+        r#"{{"jsonrpc":"2.0","method":"camera.record_target","params":{{}}}}"#
+    )
+    .unwrap();
     let capabilities = r#"{"jsonrpc":"2.0","id":9007199254740993123456789,"method":"camera.capabilities","params":{ }}"#;
     let pad = " ".repeat(65536 - capabilities.len());
     writeln!(input, "{capabilities}{pad}").unwrap();
@@ -107,6 +112,13 @@ fn stdio_protocol_and_owned_fixture_end_to_end() {
     assert_eq!(capabilities["runtime"]["arch"], std::env::consts::ARCH);
     assert_eq!(capabilities["runtime"]["mode"], "full");
     assert!(capabilities["runtime"]["token_elevated"].is_boolean());
+    assert_eq!(capabilities["target_recording"]["requires_elevation"], true);
+    assert!(
+        capabilities["methods"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("camera.record_target"))
+    );
     assert_eq!(
         capabilities["system_survey"]["default_file_activity"],
         "full"

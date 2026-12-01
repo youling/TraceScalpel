@@ -24,6 +24,8 @@ use windows_sys::Win32::System::Threading::{
 use super::{live_collect, observe, schema};
 use crate::survey::{Kind, Survey};
 
+pub(crate) mod target;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
@@ -59,7 +61,7 @@ struct GroupRequest {
     processes: Vec<ProcessRequest>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ProcessRequest {
     pid: u32,
@@ -201,11 +203,19 @@ struct SelectedGroup {
 struct Selection {
     groups: Vec<SelectedGroup>,
     by_pid: HashMap<u32, usize>,
-    threads: HashMap<u32, (usize, OwnedHandle)>,
+    threads: HashMap<u32, PinnedThread>,
+}
+
+const MAX_PINNED_THREADS: usize = 4096;
+
+struct PinnedThread {
+    group: usize,
+    pid: u32,
+    _handle: OwnedHandle,
 }
 
 impl Selection {
-    fn pin(groups: Vec<GroupRequest>) -> io::Result<Self> {
+    fn pin(groups: Vec<GroupRequest>, pin_initial_threads: bool) -> io::Result<Self> {
         let mut resolved = Self {
             groups: Vec::new(),
             by_pid: HashMap::new(),
@@ -224,14 +234,13 @@ impl Selection {
                 unpinned_threads: 0,
             });
         }
-        if !resolved.groups.is_empty() {
+        if pin_initial_threads && !resolved.groups.is_empty() {
             resolved.pin_threads()?;
         }
         Ok(resolved)
     }
 
     fn pin_threads(&mut self) -> io::Result<()> {
-        const MAX_PINNED_THREADS: usize = 4096;
         // SAFETY: This is a read-only snapshot, with no per-process module or heap flags.
         let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
         if raw == INVALID_HANDLE_VALUE {
@@ -253,7 +262,14 @@ impl Selection {
                 if self.threads.len() < MAX_PINNED_THREADS
                     && let Some(thread) = pin_thread(entry.th32ThreadID, entry.th32OwnerProcessID)
                 {
-                    self.threads.insert(entry.th32ThreadID, (group, thread));
+                    self.threads.insert(
+                        entry.th32ThreadID,
+                        PinnedThread {
+                            group,
+                            pid: entry.th32OwnerProcessID,
+                            _handle: thread,
+                        },
+                    );
                     counts.pinned_threads += 1;
                 } else {
                     counts.unpinned_threads += 1;
@@ -404,15 +420,15 @@ impl Observer {
                 return;
             };
             group
-        } else if let Some((group, _)) = activity
+        } else if let Some(thread) = activity
             .issuing_tid
             .and_then(|tid| self.selection.threads.get(&tid))
         {
             source.matched_initial_thread.add(bytes);
-            self.groups[*group].sources[index]
+            self.groups[thread.group].sources[index]
                 .matched_initial_thread
                 .add(bytes);
-            *group
+            thread.group
         } else {
             source.owner_unresolved.add(bytes);
             return;
@@ -456,7 +472,7 @@ fn exercise(
     crate::startup::require_elevation()?;
     let before = sample_resources();
     let clock_before = crate::timebase::sample().ok();
-    let selection = Selection::pin(request.groups)?;
+    let selection = Selection::pin(request.groups, true)?;
     let required = request.file_activity.flags();
     let (observer, session) = live_collect::collect(
         live_collect::ProviderFlags {
@@ -486,6 +502,9 @@ fn exercise(
 
 #[cfg(test)]
 mod file_profile_control;
+
+#[cfg(test)]
+mod target_control;
 
 #[cfg(test)]
 mod tests {

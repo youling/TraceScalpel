@@ -46,8 +46,11 @@ process to choose its scratch location.
 
 Run the Windows subprocess integration tests with `cargo test --locked`.
 
-The evidence MVP also seals private ETL and reads it through SQLite WAL,
-binary segments, or redb. See the [Windows evidence MVP](docs/WINDOWS-MVP.md)
+On Windows, the elevated capture entry supports a short ETW window for selected
+process instances and event kinds. It seals filtered file-open or TCP/UDP
+metadata and the session receipt. A separate reader verifies the capture and
+queries it by ID through SQLite WAL, binary segments, or redb. The owned fixture
+also supports private ETL. See the [Windows evidence MVP](docs/WINDOWS-MVP.md)
 for the API, local clock contract, and comparison measurements.
 
 ## Design and verification

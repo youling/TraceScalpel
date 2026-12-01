@@ -15,10 +15,13 @@ TraceScalpel 以 API 为采集、核验和查询的主入口。后续 CLI、GUI�
 | 发现与自检 | `camera.capabilities`、`camera.run_fixture`、`camera.inspect_storage` |
 | 仅统计 Windows 活动 | `camera.survey_idle`，使用获授权的 Windows 管理员启动 `tracescalpel-capture.exe --survey` |
 | 自有负载封存与读取 | `camera.record_fixture`、`camera.verify_capture`、`camera.query_events` |
+| 目标实例短窗录制 | `camera.record_target`，使用管理员入口 `tracescalpel-capture.exe`，然后由普通入口按封存 ID 核验和查询 |
 
 文件统计档位由 `system_survey.file_activity_profiles` 声明。`camera.survey_idle` 的 `file_activity` 可省略或选 `full`、`initiation`。调用者根据所需的文件起始或结束证据选择档位，并用响应回显和实际 ETW flags 核对。
 
-入口使用逐行 UTF‑8 JSON-RPC 2.0。单个请求在换行前最多 65,536 字节。标准输出承载响应，诊断走标准错误。客户端按请求 ID 读取结果，分别判断 RPC 错误、结果的 `schema_version` 和实际的覆盖及清理状态。请求 ID 用于配对，多次提交同一 ID 仍可产生多次调用。统计会话按窗口及收尾期限返回。遇到连接中断或超时，调用者将结果标为未知，先核对原调用的运行回执再决定重试。 [JSON-RPC 2.0](https://www.jsonrpc.org/specification) · [Windows 参数与结果](WINDOWS-MVP.md)
+短窗录制需要显式指定事件类和进程实例。实例键由 PID 与进程创建 FILETIME 组成。请求成功返回封存清单和 `capture_id`。读取前核验封存摘要，并按查询结果的覆盖与 ETW 回执解释观测。 [Windows 目标录制示例](WINDOWS-MVP.md#目标实例短窗录制)
+
+入口使用逐行 UTF‑8 JSON-RPC 2.0。单个请求在换行前最多 65,536 字节。标准输出承载响应，诊断走标准错误。客户端按请求 ID 读取结果，分别判断 RPC 错误、结果版本和实际的覆盖及清理状态。请求 ID 用于配对，多次提交同一 ID 仍可产生多次调用。统计和录制请求均须带请求 ID。遇到连接中断或超时，调用者将结果标为未知，先核对原调用的运行回执再决定重试。 [JSON-RPC 2.0](https://www.jsonrpc.org/specification) · [Windows 参数与结果](WINDOWS-MVP.md)
 
 ## 舰队适配边界
 
