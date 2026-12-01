@@ -97,3 +97,17 @@ jobs:
             throw "Missing initiation profile response: $($response | ConvertTo-Json -Depth 5 -Compress)"
           }
           Write-Host 'The Agent API selected initiation and Windows excluded file completion.'
+      - name: Verify scoped ETW recording and sealed query
+        timeout-minutes: 3
+        env:
+          TRACESCALPEL_TARGET_RECORD_CONTROL: "1"
+        run: |
+          cargo test --locked --lib etw::live_survey::target_control::owned_target_recording -- --exact --ignored --nocapture 2>&1 |
+            Tee-Object -Variable targetControl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not ($targetControl -match '^test result: ok\. 1 passed;')) {
+            throw 'Expected exactly one native scoped ETW control test'
+          }
+          cargo build --locked --bins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./validation/target_recording.ps1
