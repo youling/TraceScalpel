@@ -24,6 +24,7 @@ use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::core::{PCWSTR, w};
 
+mod ordinary;
 mod realtime;
 
 const ETL_MIB: u32 = 4;
