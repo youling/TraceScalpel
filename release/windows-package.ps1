@@ -97,11 +97,15 @@ try {
         sqlite = @{version = $sqliteRelease; upstream_notice = 'https://sqlite.org/copyright.html'}
     }
     $receipt | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $stage 'package.json') -Encoding utf8
+    $timestamp = [DateTimeOffset]::FromUnixTimeSeconds([long](git show -s --format=%ct $commit)).UtcDateTime
     $inventory = foreach ($file in (Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullName)) {
+        $file.LastWriteTimeUtc = $timestamp
         $relative = [IO.Path]::GetRelativePath($stage, $file.FullName).Replace('\', '/')
         "$(File-Digest $file.FullName)  $relative"
     }
-    $inventory | Set-Content -LiteralPath (Join-Path $stage 'SHA256SUMS.txt') -Encoding ascii
+    $inventoryPath = Join-Path $stage 'SHA256SUMS.txt'
+    $inventory | Set-Content -LiteralPath $inventoryPath -Encoding ascii
+    (Get-Item -LiteralPath $inventoryPath).LastWriteTimeUtc = $timestamp
     Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
     Expand-Archive -LiteralPath $zip -DestinationPath $extracted
     foreach ($entry in $inventory) {
