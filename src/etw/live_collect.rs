@@ -192,9 +192,11 @@ impl LiveSession {
         let mut properties = session_properties(guid);
         let mut handle = CONTROLTRACE_HANDLE::default();
         // SAFETY: The unique terminated name and complete properties allocation live for the call.
-        win_status(unsafe {
-            StartTraceW(&mut handle, name.as_ptr(), (&raw mut properties).cast())
-        })?;
+        let status =
+            unsafe { StartTraceW(&mut handle, name.as_ptr(), (&raw mut properties).cast()) };
+        if status != ERROR_SUCCESS {
+            return Err(super::session_capacity::StartFailure::from_status(status));
+        }
         Ok(Self {
             id: SessionId { handle, guid },
             name,

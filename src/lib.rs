@@ -106,14 +106,29 @@ fn survey_response(id: Value, params: Option<&&RawValue>) -> Value {
     };
     match live_survey::run(request) {
         Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-        Err(failure) => json!({
-            "jsonrpc": "2.0", "id": id, "error": {
-                "code": if failure.kind() == io::ErrorKind::InvalidInput { -32602 } else { -32011 },
-                "message": "System survey unavailable",
-                "data": {"kind": format!("{:?}", failure.kind()), "os_error": failure.raw_os_error(), "detail": failure.to_string()}
-            }
-        }),
+        Err(failure) => survey_error_response(id, &failure),
     }
+}
+
+fn survey_error_response(id: Value, failure: &io::Error) -> Value {
+    let start_failure = failure
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<etw::session_capacity::StartFailure>());
+    let mut data = json!({
+        "kind": format!("{:?}", failure.kind()),
+        "os_error": start_failure.map(|start| start.win32_status as i32).or_else(|| failure.raw_os_error()),
+        "detail": failure.to_string(),
+    });
+    if let Some(start) = start_failure {
+        data["native_failure"] = json!(start);
+    }
+    json!({
+        "jsonrpc": "2.0", "id": id, "error": {
+            "code": if start_failure.is_none() && failure.kind() == io::ErrorKind::InvalidInput { -32602 } else { -32011 },
+            "message": "System survey unavailable",
+            "data": data,
+        }
+    })
 }
 
 fn handle(line: &[u8], survey_only: bool) -> Option<Value> {

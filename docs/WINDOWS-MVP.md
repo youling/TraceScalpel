@@ -111,3 +111,5 @@ ETW 会话负责原始 QPC 区间、内存缓冲和系统丢失计数。两次 U
 统计量包括供比较的 ETW 事件体字节数、约 100 ms 峰值、事件版本和有限的顶层字段目录。字段值、事件体与路径不进入输出。采集进程的 CPU 时间覆盖实例选择到停止排空，工作集取前后快照，峰值为该进程生命周期峰值。系统 ETW 缓冲另报。进程组覆盖率、采集丢失、文件与磁盘之间的重复观测分别解释，实机规模以 [#10](https://github.com/youling/TraceScalpel/issues/10) 的窗口回执为准。 [Windows 进程内存计数](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters)
 
 原生启动、停止、排空和关闭各有调用方等候期限。超时返回失败或带有未确认清理状态的部分统计。原生调用和回调状态仍由后台线程持有，且同一进程在清理确认前拒绝再次启动会话。 [ETW 实时消费者关闭](https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-closetrace)
+
+`StartTraceW` 拒绝建立会话时，API 返回 `-32011`，在 `error.data.native_failure` 中保留阶段、Win32 错误码和 `window_started: false`。遇到 1450，同一回执附带只读容量快照和各查询的返回码。总量上限来自系统配置查询，枚举统计仅代表调用令牌可见的非私有会话，系统标记计数供诊断。Windows 既可能达到系统日志会话上限，也可能达到总会话上限。实际可用槽位和命中的具体上限仍需独立核实。 [StartTraceW 资源限制](https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-starttracew) · [QueryAllTracesW 可见范围](https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-queryalltracesw) · [查询类型](https://learn.microsoft.com/en-us/windows/win32/api/evntrace/ne-evntrace-trace_query_info_class)

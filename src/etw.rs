@@ -434,6 +434,7 @@ mod live_collect;
 pub(crate) mod live_survey;
 mod observe;
 mod schema;
+pub(crate) mod session_capacity;
 
 #[cfg(test)]
 mod system_probe;
