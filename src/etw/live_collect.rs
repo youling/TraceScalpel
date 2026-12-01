@@ -36,6 +36,12 @@ impl BufferPool {
     pub(super) const WIDER: Self = Self(256);
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ProviderFlags {
+    pub(super) required: u32,
+    pub(super) excluded: u32,
+}
+
 struct Flight {
     gate: &'static AtomicBool,
     unconfirmed: AtomicBool,
@@ -261,7 +267,7 @@ struct StopResult {
 }
 
 enum StopWhen {
-    Arm(u32),
+    Arm(ProviderFlags),
     Deadline(Instant),
     Now,
 }
@@ -553,7 +559,7 @@ struct NativeArmed {
     flags_sampled: i64,
 }
 
-fn arm_native(session: SessionId, flags: u32) -> io::Result<NativeArmed> {
+fn arm_native(session: SessionId, flags: ProviderFlags) -> io::Result<NativeArmed> {
     let mut p = session_properties(session.guid);
     win_status(session.control(&mut p, EVENT_TRACE_CONTROL_QUERY))?;
     let pool = Pool::from_native(&p.properties);
@@ -563,14 +569,15 @@ fn arm_native(session: SessionId, flags: u32) -> io::Result<NativeArmed> {
     let mut p = session_properties(session.guid);
     // UPDATE ORs real-time delivery into the existing logger mode.
     p.properties.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
-    p.properties.EnableFlags = flags | EVENT_TRACE_FLAG_NO_SYSCONFIG;
+    p.properties.EnableFlags = flags.required | EVENT_TRACE_FLAG_NO_SYSCONFIG;
     p.properties.FlushTimer = 0;
     p.properties.MaximumBuffers = 0;
     win_status(session.control(&mut p, EVENT_TRACE_CONTROL_UPDATE))?;
     let mut p = session_properties(session.guid);
     win_status(session.control(&mut p, EVENT_TRACE_CONTROL_QUERY))?;
     let flags_sampled = qpc()?;
-    if p.properties.EnableFlags & !EVENT_TRACE_FLAG_NO_SYSCONFIG != flags
+    if p.properties.EnableFlags & flags.required != flags.required
+        || p.properties.EnableFlags & flags.excluded != 0
         || !Pool::from_native(&p.properties).within_limit()
     {
         return Err(io::Error::other(
@@ -689,7 +696,7 @@ fn arm<O>(
 /// half-open QPC window. Initialization and the owned fixture workload run synchronously on the
 /// caller. Native threads can outlive a failed capture and hold the in-flight guard until cleanup.
 pub(super) fn collect<O: Send + 'static>(
-    flags: u32,
+    flags: ProviderFlags,
     duration: Duration,
     buffers: BufferPool,
     initialize: impl FnOnce(Window) -> io::Result<O>,
@@ -881,7 +888,10 @@ mod tests {
     #[test]
     fn invalid_duration_never_starts_native_session() {
         let result = collect(
-            0,
+            ProviderFlags {
+                required: 0,
+                excluded: 0,
+            },
             Duration::ZERO,
             BufferPool::STANDARD,
             |_| panic!("invalid duration must fail before initialization"),

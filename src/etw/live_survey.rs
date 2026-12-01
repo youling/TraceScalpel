@@ -457,8 +457,12 @@ fn exercise(
     let before = sample_resources();
     let clock_before = crate::timebase::sample().ok();
     let selection = Selection::pin(request.groups)?;
+    let required = request.file_activity.flags();
     let (observer, session) = live_collect::collect(
-        request.file_activity.flags(),
+        live_collect::ProviderFlags {
+            required,
+            excluded: observe::FLAGS & !required,
+        },
         Duration::from_secs(u64::from(request.seconds)),
         buffers,
         |window| Observer::new(window, selection),
@@ -479,6 +483,9 @@ fn exercise(
     });
     Ok(report)
 }
+
+#[cfg(test)]
+mod file_profile_control;
 
 #[cfg(test)]
 mod tests {
