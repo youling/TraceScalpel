@@ -230,3 +230,116 @@ fn fixture_v1_manifest_serialization_and_source_restrictions_hold() {
             .is_ok()
     );
 }
+
+#[test]
+fn observation_marker_range_requires_verified_receipt_and_pages_stably() {
+    let root = Scratch::new();
+    for backend in [Backend::Sqlite, Backend::Segments, Backend::Redb] {
+        let mut capture = synthetic_capture(
+            vec![row(1, 1, 10), row(2, 2, 10), row(3, 2, 10), row(4, 5, 10)],
+            true,
+        );
+        capture.receipt["observation"] = json!({
+            "schema_version": 1, "observation_id": "observation-1",
+            "ready_qpc": QPC_START.to_string(), "stop_qpc": (QPC_START + 10).to_string(),
+            "markers": [
+                {"marker_id":"begin", "label":null, "qpc":(QPC_START + 1).to_string()},
+                {"marker_id":"end", "label":"end", "qpc":(QPC_START + 5).to_string()}
+            ]
+        });
+        let manifest = seal_target_capture(&root.0, backend, capture).unwrap();
+        let id = manifest["capture_id"].as_str().unwrap();
+        let range = json!({"start":"begin", "end":"end"});
+        let page = read_page(
+            &root.0,
+            id,
+            json!({"marker_range":range, "process_id":10, "limit":1}),
+        )
+        .unwrap();
+        assert_eq!(page["events"][0]["sequence"], "1");
+        assert_eq!(page["marker_range"], range);
+        let next = read_page(
+            &root.0,
+            id,
+            json!({"marker_range":range, "process_id":10, "limit":2, "cursor":page["next_cursor"]}),
+        )
+        .unwrap();
+        assert_eq!(next["query_id"], page["query_id"]);
+        assert_eq!(
+            next["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["sequence"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["2", "3"]
+        );
+        assert!(next["next_cursor"].is_null());
+        assert!(
+            read_page(
+                &root.0,
+                id,
+                json!({"marker_range":range, "qpc_start":QPC_START.to_string()})
+            )
+            .is_err()
+        );
+        assert!(
+            read_page(
+                &root.0,
+                id,
+                json!({"marker_range":{"start":"missing", "end":"end"}})
+            )
+            .is_err()
+        );
+        assert!(
+            read_page(
+                &root.0,
+                id,
+                json!({"marker_range":{"start":"end", "end":"begin"}})
+            )
+            .is_err()
+        );
+        assert_eq!(
+            read_page(&root.0, id, json!({"marker_range":range, "process_id":30})).unwrap()["coverage"]
+                ["status"],
+            "outside_scope"
+        );
+        let receipt = root.0.join(id).join(ETW_RECEIPT_FILE);
+        let mut bytes = fs::read(&receipt).unwrap();
+        bytes[0] ^= 1;
+        fs::write(receipt, bytes).unwrap();
+        assert_eq!(
+            read_page(&root.0, id, json!({"marker_range":range}))
+                .unwrap_err()
+                .to_string(),
+            "evidence digest mismatch"
+        );
+    }
+    let old =
+        seal_target_capture(&root.0, Backend::Segments, synthetic_capture(vec![], true)).unwrap();
+    assert!(
+        read_page(
+            &root.0,
+            old["capture_id"].as_str().unwrap(),
+            json!({"marker_range":{"start":"begin", "end":"end"}})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn malformed_observation_markers_are_rejected() {
+    let base = json!({"selectors": {"seconds":1,"processes":[{"pid":10,"creation_filetime":"134000000000000000"}],"event_kinds":["file_open"],"max_rows":3,"file_path_prefixes":[r"\??\C:\test"]}, "observation":{"schema_version":1,"observation_id":"x","ready_qpc":"1","stop_qpc":"9","markers":[{"marker_id":"a","label":null,"qpc":"2"},{"marker_id":"b","label":null,"qpc":"3"}]}});
+    let range = MarkerRange {
+        start: "a".into(),
+        end: "b".into(),
+    };
+    for bad in [json!("bad"), json!("10")] {
+        let mut receipt = base.clone();
+        receipt["observation"]["markers"][0]["qpc"] = bad;
+        assert!(marker_window(&serde_json::from_value(receipt).unwrap(), &range).is_err());
+    }
+    let mut receipt = base;
+    receipt["observation"]["markers"][1]["marker_id"] = json!("a");
+    assert!(marker_window(&serde_json::from_value(receipt).unwrap(), &range).is_err());
+}

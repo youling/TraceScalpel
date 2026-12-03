@@ -1,7 +1,7 @@
 //! Real-time system ETW delivery for a bounded passive window.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -84,6 +84,66 @@ pub(super) struct Window {
 impl Window {
     fn contains(self, tick: i64) -> bool {
         (self.start..self.end).contains(&tick)
+    }
+}
+
+/// A configured capture window; this does not assert source delivery readiness.
+#[derive(Clone)]
+pub(crate) struct ActiveWindow {
+    pub(crate) start_qpc: i64,
+    pub(crate) end_qpc: i64,
+    pub(crate) frequency_hz: i64,
+    pub(crate) effective_enable_flags: u32,
+    cutoff: Arc<Cutoff>,
+    stop: Sender<StopWhen>,
+}
+
+struct Cutoff {
+    tick: AtomicI64,
+    stop_state: Mutex<StopState>,
+}
+
+#[derive(Default)]
+struct StopState {
+    initiated: Option<Instant>,
+    latched: bool,
+}
+
+impl Cutoff {
+    fn new(tick: i64) -> Self {
+        Self {
+            tick: AtomicI64::new(tick),
+            stop_state: Mutex::new(StopState::default()),
+        }
+    }
+}
+
+impl ActiveWindow {
+    /// Latch the first valid exclusive cutoff and initiate stopping the owned session.
+    pub(crate) fn stop_at(&self, tick: i64) -> io::Result<i64> {
+        let mut state = self
+            .cutoff
+            .stop_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if state.latched {
+            return Ok(self.cutoff.tick.load(Ordering::Acquire));
+        }
+        let now = qpc()?;
+        if tick <= self.start_qpc || tick > now {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cutoff must be after start and no later than the current QPC",
+            ));
+        }
+        self.stop.send(StopWhen::Now).map_err(|_| {
+            io::Error::new(io::ErrorKind::BrokenPipe, "ETW controller already stopped")
+        })?;
+        let tick = tick.min(self.end_qpc);
+        self.cutoff.tick.store(tick, Ordering::Release);
+        state.initiated = Some(Instant::now());
+        state.latched = true;
+        Ok(tick)
     }
 }
 
@@ -275,6 +335,7 @@ enum StopWhen {
 struct Run<O> {
     output: O,
     window: Window,
+    cutoff: Arc<Cutoff>,
 }
 
 struct CallbackContext<O> {
@@ -306,7 +367,8 @@ impl<O> CallbackContext<O> {
             return;
         };
         let tick = event.EventHeader.TimeStamp;
-        if run.window.contains(tick) {
+        let cutoff = run.cutoff.tick.load(Ordering::Acquire);
+        if run.window.contains(tick) && tick < cutoff {
             self.first_in_window.get_or_insert(tick);
             self.inside = self.inside.saturating_add(1);
             self.panicked =
@@ -551,6 +613,7 @@ fn ticks(duration: Duration, frequency: i64) -> io::Result<i64> {
 struct Armed {
     window: Window,
     end_wall: Instant,
+    cutoff: Arc<Cutoff>,
 }
 
 struct NativeArmed {
@@ -656,7 +719,8 @@ fn arm<O>(
     initialize: impl FnOnce(Window) -> io::Result<O>,
     configure: mpsc::SyncSender<Run<O>>,
     stop: &Sender<StopWhen>,
-    workload: impl FnOnce() -> io::Result<()>,
+    ready: impl FnOnce(ActiveWindow) -> io::Result<()>,
+    flags: u32,
 ) -> io::Result<Armed> {
     let start_tick = qpc()?;
     let start_wall = Instant::now() + ARMING_LEAD;
@@ -671,13 +735,20 @@ fn arm<O>(
         end,
         frequency,
     };
+    let cutoff = Arc::new(Cutoff::new(end));
     let output = initialize(window)?;
-    configure.send(Run { output, window }).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::BrokenPipe,
-            "ETW consumer exited before arming",
-        )
-    })?;
+    configure
+        .send(Run {
+            output,
+            window,
+            cutoff: Arc::clone(&cutoff),
+        })
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "ETW consumer exited before arming",
+            )
+        })?;
     if qpc()? >= start {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -688,8 +759,19 @@ fn arm<O>(
     stop.send(StopWhen::Deadline(end_wall))
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ETW setup deadline elapsed"))?;
     thread::sleep(start_wall.saturating_duration_since(Instant::now()));
-    workload()?;
-    Ok(Armed { window, end_wall })
+    ready(ActiveWindow {
+        start_qpc: start,
+        end_qpc: end,
+        frequency_hz: frequency,
+        effective_enable_flags: flags,
+        cutoff: Arc::clone(&cutoff),
+        stop: stop.clone(),
+    })?;
+    Ok(Armed {
+        window,
+        end_wall,
+        cutoff,
+    })
 }
 
 /// Own one bounded real-time session. The observer receives borrowed records in the requested
@@ -702,6 +784,26 @@ pub(super) fn collect<O: Send + 'static>(
     initialize: impl FnOnce(Window) -> io::Result<O>,
     observe: fn(&mut O, &EVENT_RECORD),
     workload: impl FnOnce() -> io::Result<()>,
+) -> io::Result<(O, SessionReport)> {
+    collect_controlled(
+        flags,
+        duration,
+        buffers,
+        initialize,
+        observe,
+        || Ok(()),
+        |_| workload(),
+    )
+}
+
+pub(super) fn collect_controlled<O: Send + 'static>(
+    flags: ProviderFlags,
+    duration: Duration,
+    buffers: BufferPool,
+    initialize: impl FnOnce(Window) -> io::Result<O>,
+    observe: fn(&mut O, &EVENT_RECORD),
+    verify_ready: impl FnOnce() -> io::Result<()>,
+    workload: impl FnOnce(ActiveWindow) -> io::Result<()>,
 ) -> io::Result<(O, SessionReport)> {
     if !(Duration::from_secs(1)..=Duration::from_secs(120)).contains(&duration) {
         return Err(io::Error::new(
@@ -731,23 +833,69 @@ pub(super) fn collect<O: Send + 'static>(
         .send(StopWhen::Arm(flags))
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ETW setup deadline elapsed"))?;
     let native = receive_until(&controller.armed, startup_deadline, "provider activation")??;
-    let armed = arm(
+    let mut armed = arm(
         duration,
         frequency,
         initialize,
         configure,
         &controller.command,
-        workload,
+        |window| {
+            verify_ready()?;
+            if qpc()? >= window.end_qpc {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "ETW window expired during readiness check",
+                ));
+            }
+            workload(window)
+        },
+        native.flags,
     )?;
-
-    let early_drain = consumer.drained.try_recv().ok();
-    let stop_deadline = if early_drain.is_some() && Instant::now() < armed.end_wall {
-        let _ = controller.command.send(StopWhen::Now);
-        Instant::now() + STOP_GRACE
-    } else {
-        armed.end_wall + STOP_GRACE
+    let cutoff = &armed.cutoff;
+    let mut early_drain = None;
+    let mut early_deadline = None;
+    let mut premature_drain = false;
+    // Poll both workers: a later stop_at on a clone tightens the deadline, and an
+    // unexpectedly terminated consumer requests prompt shutdown of the session.
+    let stop = loop {
+        if early_drain.is_none() {
+            early_drain = consumer.drained.try_recv().ok();
+            if early_drain.is_some() {
+                let now_tick = qpc().ok();
+                let cutoff_tick = cutoff.tick.load(Ordering::Acquire);
+                premature_drain = now_tick.is_none_or(|now| now < cutoff_tick);
+                if premature_drain {
+                    let _ = controller.command.send(StopWhen::Now);
+                    early_deadline = Some(Instant::now() + STOP_GRACE);
+                }
+            }
+        }
+        let initiated = cutoff
+            .stop_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .initiated;
+        let deadline = early_deadline.unwrap_or_else(|| {
+            initiated.map_or(armed.end_wall, |at| at.min(armed.end_wall)) + STOP_GRACE
+        });
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break None;
+        }
+        match controller
+            .stopped
+            .recv_timeout(remaining.min(Duration::from_millis(20)))
+        {
+            Ok(result) => break Some(result),
+            Err(RecvTimeoutError::Disconnected) => break None,
+            Err(RecvTimeoutError::Timeout) => continue,
+        }
     };
-    let stop = receive_until(&controller.stopped, stop_deadline, "native stop").ok();
+    {
+        let mut state = cutoff.stop_state.lock().unwrap_or_else(|e| e.into_inner());
+        state.latched = true;
+        armed.window.end = cutoff.tick.load(Ordering::Acquire);
+    }
     let mut forced_close = !stop.as_ref().is_some_and(|s| s.code == ERROR_SUCCESS);
     if forced_close {
         consumer.close.cancel();
@@ -785,6 +933,7 @@ pub(super) fn collect<O: Send + 'static>(
         .output
         .ok_or_else(|| io::Error::other("ETW consumer exited before installing the accumulator"))?;
     let complete = !forced_close
+        && !premature_drain
         && !drained.panicked
         && drained.code == ERROR_SUCCESS
         && matches!(close_code, Some(ERROR_SUCCESS | ERROR_CTX_CLOSE_PENDING))
@@ -811,7 +960,7 @@ pub(super) fn collect<O: Send + 'static>(
         complete,
         requested_duration_ns: duration.as_nanos().to_string(),
         logger_mode: "named_system_logger_realtime",
-        readiness: "reader_open; provider readiness not independently established",
+        readiness: "reader_open; effective flags configured; source delivery not independently established",
         effective_enable_flags: native.flags,
         pool_after_open: native.pool,
         reader_open_qpc: opened.opened_qpc.to_string(),
@@ -848,6 +997,46 @@ pub(super) fn collect<O: Send + 'static>(
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn active_window_latches_first_stop_across_clones() {
+        use super::*;
+        let now = qpc().unwrap();
+        let (send, receive) = mpsc::channel();
+        let active = ActiveWindow {
+            start_qpc: now - 1,
+            end_qpc: now + frequency().unwrap(),
+            frequency_hz: frequency().unwrap(),
+            effective_enable_flags: 7,
+            cutoff: Arc::new(Cutoff::new(now + frequency().unwrap())),
+            stop: send,
+        };
+        let other = active.clone();
+        assert_eq!(other.stop_at(now).unwrap(), now);
+        assert!(matches!(receive.try_recv(), Ok(StopWhen::Now)));
+        assert_eq!(active.stop_at(now - 1).unwrap(), now);
+        assert!(receive.try_recv().is_err());
+        assert!(active.cutoff.stop_state.lock().unwrap().initiated.is_some());
+    }
+
+    #[test]
+    fn failed_stop_does_not_latch_cutoff() {
+        use super::*;
+        let now = qpc().unwrap();
+        let (send, receive) = mpsc::channel();
+        drop(receive);
+        let cutoff = Arc::new(Cutoff::new(now + 1));
+        let active = ActiveWindow {
+            start_qpc: now - 1,
+            end_qpc: now + 1,
+            frequency_hz: 1,
+            effective_enable_flags: 0,
+            cutoff: Arc::clone(&cutoff),
+            stop: send,
+        };
+        assert!(active.stop_at(now).is_err());
+        assert!(!cutoff.stop_state.lock().unwrap().latched);
+    }
+
     use super::*;
 
     #[test]
@@ -861,6 +1050,7 @@ mod tests {
         send.send(Run {
             output: Vec::new(),
             window,
+            cutoff: Arc::new(Cutoff::new(103)),
         })
         .unwrap();
         let mut state = CallbackContext {

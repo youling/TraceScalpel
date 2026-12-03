@@ -75,8 +75,8 @@ pub struct RecordRequest {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TargetRecordRequest {
-    backend: Backend,
-    capture: target::Request,
+    pub(crate) backend: Backend,
+    pub(crate) capture: target::Request,
 }
 
 #[derive(Deserialize)]
@@ -91,9 +91,17 @@ pub struct QueryRequest {
     capture_id: String,
     qpc_start: Option<String>,
     qpc_end: Option<String>,
+    marker_range: Option<MarkerRange>,
     process_id: Option<u32>,
     limit: Option<usize>,
     cursor: Option<Cursor>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct MarkerRange {
+    start: String,
+    end: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -155,6 +163,66 @@ struct NativeLoss {
 #[derive(Deserialize)]
 struct TargetReceipt {
     selectors: target::Request,
+    observation: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct ObservationReceipt {
+    schema_version: u32,
+    observation_id: String,
+    ready_qpc: String,
+    stop_qpc: String,
+    markers: Vec<ObservationMarker>,
+}
+
+#[derive(Deserialize)]
+struct ObservationMarker {
+    marker_id: String,
+    label: Option<String>,
+    qpc: String,
+}
+
+fn marker_window(receipt: &TargetReceipt, range: &MarkerRange) -> io::Result<(i64, i64)> {
+    let value = receipt
+        .observation
+        .as_ref()
+        .ok_or_else(|| input_error("capture has no compatible observation markers"))?;
+    let observation: ObservationReceipt = serde_json::from_value(value.clone())
+        .map_err(|_| invalid_data("invalid observation receipt"))?;
+    if observation.schema_version != 1 || observation.observation_id.is_empty() {
+        return Err(invalid_data("unsupported observation receipt"));
+    }
+    let ready =
+        ticks(&observation.ready_qpc).map_err(|_| invalid_data("invalid observation QPC"))?;
+    let stop = ticks(&observation.stop_qpc).map_err(|_| invalid_data("invalid observation QPC"))?;
+    if ready > stop {
+        return Err(invalid_data("invalid observation window"));
+    }
+    let mut ids = std::collections::HashSet::new();
+    let mut start = None;
+    let mut end = None;
+    for marker in &observation.markers {
+        let qpc = ticks(&marker.qpc).map_err(|_| invalid_data("invalid marker QPC"))?;
+        if marker.marker_id.is_empty()
+            || !ids.insert(&marker.marker_id)
+            || !(ready..=stop).contains(&qpc)
+        {
+            return Err(invalid_data("invalid observation marker"));
+        }
+        let _ = &marker.label;
+        if marker.marker_id == range.start {
+            start = Some(qpc);
+        }
+        if marker.marker_id == range.end {
+            end = Some(qpc);
+        }
+    }
+    let lo = start.ok_or_else(|| input_error("start marker not found"))?;
+    let hi = end.ok_or_else(|| input_error("end marker not found"))?;
+    if lo >= hi {
+        return Err(input_error("invalid marker window"));
+    }
+    Ok((lo, hi))
 }
 
 fn input_error(message: &'static str) -> io::Error {
@@ -570,18 +638,45 @@ pub fn query(request: QueryRequest) -> io::Result<Value> {
 fn query_capture(dir: &Path, manifest: Manifest, request: QueryRequest) -> io::Result<Value> {
     let start = ticks(&manifest.qpc_start)?;
     let end = ticks(&manifest.qpc_end)?;
-    let lo = request
-        .qpc_start
-        .as_deref()
-        .map(ticks)
-        .transpose()?
-        .unwrap_or(start);
-    let hi = request
-        .qpc_end
-        .as_deref()
-        .map(ticks)
-        .transpose()?
-        .unwrap_or(end);
+    if request.marker_range.is_some() && (request.qpc_start.is_some() || request.qpc_end.is_some())
+    {
+        return Err(input_error(
+            "marker range and QPC bounds are mutually exclusive",
+        ));
+    }
+    // Do not read marker IDs or selectors until all sealed artifacts are verified.
+    verify_sealed(dir, &manifest)?;
+    let target_metadata = matches!(manifest.source, Source::EtwTarget);
+    let receipt: Option<TargetReceipt> =
+        if target_metadata && (request.marker_range.is_some() || request.process_id.is_some()) {
+            Some(serde_json::from_reader(plain_file(
+                &dir.join(ETW_RECEIPT_FILE),
+                MAX_ARTIFACT_BYTES,
+            )?)?)
+        } else {
+            None
+        };
+    let (lo, hi) = if let Some(range) = &request.marker_range {
+        let receipt = receipt
+            .as_ref()
+            .ok_or_else(|| input_error("marker range requires target observation evidence"))?;
+        marker_window(receipt, range)?
+    } else {
+        (
+            request
+                .qpc_start
+                .as_deref()
+                .map(ticks)
+                .transpose()?
+                .unwrap_or(start),
+            request
+                .qpc_end
+                .as_deref()
+                .map(ticks)
+                .transpose()?
+                .unwrap_or(end),
+        )
+    };
     let limit = request.limit.unwrap_or(MAX_PAGE_ROWS);
     if lo >= hi || !(1..=MAX_PAGE_ROWS).contains(&limit) {
         return Err(input_error("invalid query window or page limit"));
@@ -605,12 +700,12 @@ fn query_capture(dir: &Path, manifest: Manifest, request: QueryRequest) -> io::R
     } else {
         None
     };
-    verify_sealed(dir, &manifest)?;
-    let target_metadata = matches!(manifest.source, Source::EtwTarget);
     let outside_scope = if target_metadata && let Some(pid) = request.process_id {
-        let receipt: TargetReceipt =
-            serde_json::from_reader(plain_file(&dir.join(ETW_RECEIPT_FILE), MAX_ARTIFACT_BYTES)?)?;
-        !receipt.selectors.contains_pid(pid)
+        !receipt
+            .as_ref()
+            .expect("target receipt loaded for PID query")
+            .selectors
+            .contains_pid(pid)
     } else {
         false
     };
@@ -672,7 +767,7 @@ fn query_capture(dir: &Path, manifest: Manifest, request: QueryRequest) -> io::R
         coverage["loss_scope"] = json!(target::LOSS_SCOPE);
         coverage["etw_receipt"] = json!(manifest.etw_receipt);
     }
-    Ok(json!({
+    let mut result = json!({
         "capture_id": manifest.capture_id,
         "source": manifest.source,
         "analysis_profile": manifest.analysis_profile,
@@ -682,5 +777,9 @@ fn query_capture(dir: &Path, manifest: Manifest, request: QueryRequest) -> io::R
         "query_id": query_id,
         "events": events,
         "next_cursor": cursor
-    }))
+    });
+    if let Some(range) = request.marker_range {
+        result["marker_range"] = serde_json::to_value(range)?;
+    }
+    Ok(result)
 }

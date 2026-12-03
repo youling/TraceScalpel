@@ -16,12 +16,28 @@ TraceScalpel 以 API 为采集、核验和查询的主入口。后续 CLI、GUI�
 | 仅统计 Windows 活动 | `camera.survey_idle`，使用获授权的 Windows 管理员启动 `tracescalpel-capture.exe --survey` |
 | 自有负载封存与读取 | `camera.record_fixture`、`camera.verify_capture`、`camera.query_events` |
 | 目标实例短窗录制 | `camera.record_target`，使用管理员入口 `tracescalpel-capture.exe`，然后由普通入口按封存 ID 核验和查询 |
+| 需要在窗内打点的观察会话 | `camera.start_capture`、`camera.capture_status`、`camera.mark`、`camera.stop_capture` |
 
 文件统计档位由 `system_survey.file_activity_profiles` 声明。`camera.survey_idle` 的 `file_activity` 可省略或选 `full`、`initiation`。调用者根据所需的文件起始或结束证据选择档位，并用响应回显和实际 ETW flags 核对。
 
 短窗录制需要显式指定事件类和进程实例。实例键由 PID 与进程创建 FILETIME 组成。请求成功返回封存清单和 `capture_id`。读取前核验封存摘要，并按查询结果的覆盖与 ETW 回执解释观测。 [Windows 目标录制示例](WINDOWS-MVP.md#目标实例短窗录制)
 
 入口使用逐行 UTF‑8 JSON-RPC 2.0。单个请求在换行前最多 65,536 字节。标准输出承载响应，诊断走标准错误。客户端按请求 ID 读取结果，分别判断 RPC 错误、结果版本和实际的覆盖及清理状态。请求 ID 用于配对，多次提交同一 ID 仍可产生多次调用。统计和录制请求均须带请求 ID。遇到连接中断或超时，调用者将结果标为未知，先核对原调用的运行回执再决定重试。 [JSON-RPC 2.0](https://www.jsonrpc.org/specification) · [Windows 参数与结果](WINDOWS-MVP.md)
+
+## 有标记的观察会话
+
+使用同一个管理员采集进程的双向 stdio，保持输入打开到取得封存 ID。已接受的启动返回 `observation_id` 和 `starting`。普通令牌下启动返回 `needs_elevation`，提升确认由调用宿主管理。每个连接同时处理一场观察会话，并提供最近一场会话的状态。
+
+| 方法 | 参数与回执 |
+| --- | --- |
+| `camera.start_capture` | 参数与 `camera.record_target` 相同。 |
+| `camera.capture_status` | 参数含 `observation_id`。状态为 `starting`、`recording`、`draining`、`sealing`、`sealed` 或 `failed`。封存后返回 `capture_id`，失败时给出原因。 |
+| `camera.mark` | 参数含 `observation_id`、`marker_id` 和可选 `label`。最多 64 个标记。ID 为 1–64 字节的 ASCII 字母、数字或 `-_.:`，标签最多 128 UTF-8 字节。标记用受理时的 QPC。同一 ID 和标签重试返回原标记，持久化状态从 `pending_seal` 到 `sealed`，失败回执为 `unsealed`。 |
+| `camera.stop_capture` | 参数含 `observation_id`。首个已受理的停止固定排他截止 tick。截止后仍可轮询排空与封存状态。未收到停止请求时以原定窗口截止。 |
+
+调用方在看到 `recording` 与 `ready_qpc` 后写起点标记，收到回执后执行动作，再写终点标记。就绪表示 ETW 消费者已打开、来源配置有效且目标实例有效，实际投递由来源回执核对。标记保存在带摘要的 ETW 回执中。普通权限读者用封存 ID 与 `marker_range: {"start":"action.start","end":"action.end"}` 查询，窗口为 `[start,end)`，也可继续使用显式 QPC 范围。标记区间和显式 QPC 区间各用一套入参。
+
+录中事件和标记由有界内存保留，本切片的持久化边界是封存。窗口内的分段落盘和中断恢复后续验收。 [Windows 能力调研](OBSERVATION-RESEARCH.md)
 
 ## 舰队适配边界
 

@@ -303,7 +303,7 @@ impl Retained {
 
 struct Observer {
     request: Request,
-    selection: Selection,
+    selection: std::sync::Arc<Selection>,
     retained: Retained,
 }
 
@@ -376,7 +376,16 @@ impl Observer {
             .add(event, kind, &self.request.processes[index], metadata);
     }
 
-    fn finish(self, session: live_collect::SessionReport, utc_anchors: Vec<Clock>) -> Capture {
+    fn finish(mut self, session: live_collect::SessionReport, utc_anchors: Vec<Clock>) -> Capture {
+        // An early cutoff can precede callbacks already delivered to the observer.
+        let before_cutoff = self.retained.rows.len();
+        self.retained
+            .rows
+            .retain(|row| row.qpc < session.window.end);
+        let discarded_after_cutoff = before_cutoff - self.retained.rows.len();
+        self.retained.counts.retained = self.retained.rows.len();
+        self.retained.counts.retained_metadata_bytes =
+            self.retained.rows.iter().map(|row| row.data.len()).sum();
         let counts = self.retained.counts;
         let file_selected = self.request.event_kinds.contains(&EventKind::FileOpen);
         let network_selected = self.request.flags().required & EVENT_TRACE_FLAG_NETWORK_TCPIP != 0;
@@ -449,6 +458,7 @@ impl Observer {
             "unobserved_event_kinds": unobserved_event_kinds,
             "utc_anchors": utc_anchors,
             "counts": counts,
+            "rows_discarded_after_cutoff": discarded_after_cutoff,
             "limits": {
                 "max_initial_thread_handles": MAX_PINNED_THREADS,
                 "max_open_path_utf16_units": observe::MAX_OPEN_PATH_UTF16_UNITS,
@@ -472,8 +482,17 @@ impl Observer {
     }
 }
 
+pub(crate) use live_collect::ActiveWindow;
+
+pub(crate) fn capture_controlled(
+    request: Request,
+    on_ready: impl FnOnce(ActiveWindow) -> io::Result<()>,
+) -> io::Result<Capture> {
+    capture_inner(request, on_ready)
+}
+
 pub(crate) fn capture(request: Request) -> io::Result<Capture> {
-    capture_inner(request, || Ok(()))
+    capture_inner(request, |_| Ok(()))
 }
 
 #[cfg(test)]
@@ -481,12 +500,12 @@ pub(crate) fn capture_with_workload(
     request: Request,
     workload: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<Capture> {
-    capture_inner(request, workload)
+    capture_inner(request, |_| workload())
 }
 
 fn capture_inner(
     request: Request,
-    workload: impl FnOnce() -> io::Result<()>,
+    workload: impl FnOnce(ActiveWindow) -> io::Result<()>,
 ) -> io::Result<Capture> {
     request.validate()?;
     crate::startup::require_elevation()?;
@@ -505,12 +524,14 @@ fn capture_inner(
     let flags = request.flags();
     let selection = Selection::pin(groups, flags.required & EVENT_TRACE_FLAG_FILE_IO_INIT != 0)?;
     let duration = Duration::from_secs(u64::from(request.seconds));
+    let selection = std::sync::Arc::new(selection);
+    let ready_selection = std::sync::Arc::clone(&selection);
     let observer = Observer {
         retained: Retained::new(request.max_rows),
         request,
         selection,
     };
-    let (observer, session) = live_collect::collect(
+    let (observer, session) = live_collect::collect_controlled(
         flags,
         duration,
         live_collect::BufferPool::STANDARD,
@@ -519,6 +540,7 @@ fn capture_inner(
             Ok(observer)
         },
         Observer::process,
+        || ready_selection.verify_live(),
         workload,
     )?;
     let utc_anchors = [clock_before, timebase::sample().ok()]
@@ -633,11 +655,11 @@ mod tests {
         let request = serde_json::from_value(network_request()).unwrap();
         let mut observer = Observer {
             request,
-            selection: Selection {
+            selection: std::sync::Arc::new(Selection {
                 groups: Vec::new(),
                 by_pid: HashMap::from([(14, 0)]),
                 threads: HashMap::new(),
-            },
+            }),
             retained: Retained::new(1),
         };
         let mut event = EVENT_RECORD::default();

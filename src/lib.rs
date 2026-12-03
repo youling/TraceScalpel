@@ -1,6 +1,7 @@
 mod etw;
 mod evidence;
 mod fixture;
+mod observation;
 mod startup;
 mod storage;
 mod survey;
@@ -145,7 +146,11 @@ fn live_capture_error_response(id: Value, failure: &io::Error, message: &str) ->
     })
 }
 
-fn handle(line: &[u8], survey_only: bool) -> Option<Value> {
+fn handle(
+    line: &[u8],
+    survey_only: bool,
+    observations: &mut observation::Observations,
+) -> Option<Value> {
     let request: &RawValue = match serde_json::from_slice(line) {
         Ok(value) => value,
         Err(_) => return Some(error(Value::Null, -32700, "Parse error")),
@@ -214,7 +219,8 @@ fn handle(line: &[u8], survey_only: bool) -> Option<Value> {
                 ][..] } else { &[
                     "camera.capabilities", "camera.run_fixture", "camera.record_fixture",
                     "camera.verify_capture", "camera.query_events", "camera.inspect_storage",
-                    "camera.survey_idle", "camera.record_target"
+                    "camera.survey_idle", "camera.record_target", "camera.start_capture",
+                    "camera.capture_status", "camera.mark", "camera.stop_capture"
                 ][..] },
                 "storage_backends": if survey_only { &[][..] } else { &["sqlite", "segments", "redb"][..] },
                 "fixture_sources": if survey_only { &[][..] } else { &["fixture_self_report", "etw_owned"][..] },
@@ -227,6 +233,12 @@ fn handle(line: &[u8], survey_only: bool) -> Option<Value> {
                     "requires_elevation": true,
                     "event_kinds": ["file_open", "tcp", "udp"],
                     "source": "etw_target"
+                })),
+                "observation_sessions": (!survey_only).then(|| json!({
+                    "requires_elevation": true,
+                    "max_active_per_connection": 1,
+                    "max_markers_per_session": observation::MAX_MARKERS,
+                    "marker_range_query": true
                 })),
                 "limitations": [
                     "Single requests only; batch requests are unsupported",
@@ -271,9 +283,28 @@ fn handle(line: &[u8], survey_only: bool) -> Option<Value> {
             startup::inspect().and_then(|status| Ok(serde_json::to_value(status)?)),
         ),
         ("camera.inspect_storage", false) => error(id, -32602, "Invalid params"),
-        ("camera.survey_idle" | "camera.record_target", _) if !respond => return None,
+        (
+            "camera.survey_idle"
+            | "camera.record_target"
+            | "camera.start_capture"
+            | "camera.mark"
+            | "camera.stop_capture",
+            _,
+        ) if !respond => return None,
         ("camera.survey_idle", _) => survey_response(id, object.get("params")),
         ("camera.record_target", _) => target_record_response(id, object.get("params")),
+        ("camera.start_capture", _) => evidence_response(id, object.get("params"), |request| {
+            observations.start(request)
+        }),
+        ("camera.capture_status", _) => evidence_response(id, object.get("params"), |request| {
+            observations.status(request)
+        }),
+        ("camera.mark", _) => evidence_response(id, object.get("params"), |request| {
+            observations.mark(request)
+        }),
+        ("camera.stop_capture", _) => evidence_response(id, object.get("params"), |request| {
+            observations.stop(request)
+        }),
         _ => error(id, -32601, "Method not found"),
     };
     respond.then_some(response)
@@ -293,6 +324,7 @@ fn serve_stdio(survey_only: bool) -> io::Result<()> {
     let stdout = io::stdout();
     let mut input = stdin.lock();
     let mut output = stdout.lock();
+    let mut observations = observation::Observations::default();
     loop {
         let response = match read_line(&mut input)? {
             Line::Eof => break,
@@ -301,7 +333,7 @@ fn serve_stdio(survey_only: bool) -> io::Result<()> {
                 -32600,
                 "Request exceeds maximum line length",
             )),
-            Line::Data(line) => handle(&line, survey_only),
+            Line::Data(line) => handle(&line, survey_only, &mut observations),
         };
         if let Some(response) = response {
             serde_json::to_writer(&mut output, &response)?;
