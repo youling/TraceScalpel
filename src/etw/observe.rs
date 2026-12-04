@@ -149,6 +149,8 @@ pub(super) fn file_open_path(event: &EVENT_RECORD) -> Option<String> {
     decode_open_path(&path[..length])
 }
 
+// Named TDH fields shared by documented Image_Load and observed v3 on Windows.
+// v3 adds signature fields, so keep the decoder independent of fixed offsets.
 // https://learn.microsoft.com/en-us/windows/win32/etw/image-load
 pub(super) fn image_load_pid(event: &EVENT_RECORD) -> Option<u32> {
     named_id(event, w!("ProcessId"), false)

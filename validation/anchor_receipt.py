@@ -92,7 +92,10 @@ def verify_truth(case, truth):
     capture, blind = case["capture"], case["blind"]
     indexed = {sample["module_name"]: sample for sample in truth["samples"]}
     if len(indexed) < 30 or len(indexed) != len(truth["samples"]) or len(blind) != len(indexed):
-        raise ValueError("Expected at least 30 unique first-load observations per condition")
+        raise ValueError(
+            f'{case["condition"]}: {len(blind)} captured anchors for {len(indexed)} distinct fixture loads'
+            f' with counts {capture.receipt["counts"]}'
+        )
     delays = {"call_to_event": [], "event_to_recorder_visible": [], "call_to_return": [],
               "call_to_handler": [], "event_to_handler": []}
     expected_before, expected_after, post_udp, parallel = 0, 0, 0, 0
@@ -179,8 +182,11 @@ def main():
     if sorted(case["condition"] for case in cases) != ["parallel", "quiet"]:
         raise ValueError("Expected exactly the quiet and parallel controls")
     blind, token = build_blind(args.reader, root, cases, args.require_ordinary)
-    if any(not case["blind"] for case in blind):
-        raise ValueError("The sealed catalogue contains no module load anchor")
+    for case in blind:
+        if not case["blind"]:
+            raise ValueError(
+                f'{case["condition"]}: no module load anchor with counts {case["capture"].receipt["counts"]}'
+            )
     references = [{"source": "external-counter-control", "state": "observed",
                    "clock_domain": "fixture-counter:uncalibrated",
                    "tick": blind[0]["blind"][0]["anchor"]["qpc"]},

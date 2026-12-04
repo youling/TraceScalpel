@@ -4,7 +4,7 @@
 
 ## 采集与时间口径
 
-在 `camera.start_capture` 或 `camera.record_target` 的 `capture` 中加入 `"event_kinds":["module_load"]` 和 `module_path_prefixes`。选择经典 ETW Image Load v2 的加载事件。归属用事件主体 PID 及已核验的创建时间，检查原始模块路径与目录边界，记录选中的模块路径和事件编号。已加载图像的 rundown 与卸载单独识别。封存中记录的是选中的原生事件元数据，定位指向带摘要的 `source.jsonl`。 [Windows Image Load](https://learn.microsoft.com/en-us/windows/win32/etw/image-load)
+在 `camera.start_capture` 或 `camera.record_target` 的 `capture` 中加入 `"event_kinds":["module_load"]` 和 `module_path_prefixes`。选择经典 ETW Image Load v2/v3 的加载事件。Windows 实测的 v3 TDH 模式仍提供 `ProcessId` 和 `FileName`，按字段名读取。归属用事件主体 PID 及已核验的创建时间，检查原始模块路径与目录边界，记录选中的模块路径和事件编号。已加载图像的 rundown 与卸载单独识别。封存中记录的是选中的原生事件元数据，定位指向带摘要的 `source.jsonl`。 [Windows Image Load](https://learn.microsoft.com/en-us/windows/win32/etw/image-load)
 
 自有控制先从时钟频率换算一格 QPC 的宽度，再测 QPC 连续读取的最小正步长。动作真值以自有装载调用前后和模块内已知处理点的 QPC 为界。启用 `measure_visibility` 时，在回调完成来源和范围匹配后、序列化前取一次 QPC。原始 ETW 记时到该点的差包括 Windows 缓冲和本地解码。跨线程同格或相邻一格的顺序保持歧义。 [Windows QPC](https://learn.microsoft.com/en-us/windows/win32/sysinfo/acquiring-high-resolution-time-stamps)
 

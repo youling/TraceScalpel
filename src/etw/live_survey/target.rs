@@ -46,11 +46,11 @@ impl EventKind {
         }
     }
 
-    fn version(self) -> u8 {
-        match self {
-            Self::FileOpen => 3,
-            Self::ModuleLoad | Self::Tcp | Self::Udp => 2,
-        }
+    fn accepts_version(self, version: u8) -> bool {
+        matches!(
+            (self, version),
+            (Self::FileOpen, 3) | (Self::ModuleLoad, 2 | 3) | (Self::Tcp | Self::Udp, 2)
+        )
     }
 
     fn flags(self) -> u32 {
@@ -363,7 +363,7 @@ impl Observer {
             self.retained.counts.outside_selectors += 1;
             return;
         };
-        if event.EventHeader.EventDescriptor.Version != kind.version() {
+        if !kind.accepts_version(event.EventHeader.EventDescriptor.Version) {
             self.retained.counts.decoder_gap += 1;
             if kind == EventKind::ModuleLoad {
                 self.retained.counts.module_decoder_gap += 1;
@@ -554,7 +554,7 @@ impl Observer {
             "row_scope": ROW_SCOPE,
             "loss_scope": LOSS_SCOPE,
             "file_scope": file_selected.then_some("classic FileIo Create v3 initiation, attributed to pinned initial threads and filtered by literal NT OpenPath directory prefix"),
-            "module_scope": self.request.event_kinds.contains(&EventKind::ModuleLoad).then_some("classic Image_Load v2 opcode 10 only, payload PID and literal NT FileName directory prefix; excludes unload and rundown"),
+            "module_scope": self.request.event_kinds.contains(&EventKind::ModuleLoad).then_some("classic Image_Load v2/v3 opcode 10 only, payload PID and literal NT FileName directory prefix; excludes unload and rundown"),
             "visibility_scope": self.request.measure_visibility.then_some("QueryPerformanceCounter sampled in callback after scope matching and before serialization; event-to-callback delay includes buffering and decoding, not action-to-event latency"),
             "network_scope": network_selected.then_some("selected classic TCP/IP and UDP/IP v2 events attributed by payload PID"),
             "sequence_order": "retained_callback_order",
@@ -680,6 +680,9 @@ mod tests {
         }
         event.EventHeader.EventDescriptor.Opcode = 10;
         assert!(EventKind::for_event(&event) == Some(EventKind::ModuleLoad));
+        assert!(EventKind::ModuleLoad.accepts_version(2));
+        assert!(EventKind::ModuleLoad.accepts_version(3));
+        assert!(!EventKind::ModuleLoad.accepts_version(4));
         assert!(matches_path(
             r"\??\D:\scratch\fixture.dll",
             r"\??\D:\scratch"
