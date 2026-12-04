@@ -149,10 +149,19 @@ pub(super) fn file_open_path(event: &EVENT_RECORD) -> Option<String> {
     decode_open_path(&path[..length])
 }
 
+// https://learn.microsoft.com/en-us/windows/win32/etw/image-load
+pub(super) fn image_load_pid(event: &EVENT_RECORD) -> Option<u32> {
+    named_id(event, w!("ProcessId"), false)
+}
+
+pub(super) fn image_load_path(event: &EVENT_RECORD) -> Option<String> {
+    let mut path = [0; (MAX_OPEN_PATH_UTF16_UNITS + 1) * 2];
+    let length = property(event, w!("FileName"), &mut path)?;
+    decode_open_path(&path[..length])
+}
+
 // All documented v2 TCP/UDP send/receive/connection classes put fixed-width
 // UInt32 PID first, in both IPv4 and IPv6. Opcode 17 (Fail) has no PID.
-// https://learn.microsoft.com/en-us/windows/win32/etw/tcpip
-// https://learn.microsoft.com/en-us/windows/win32/etw/udpip
 // https://learn.microsoft.com/en-us/windows/win32/etw/tcpip-typegroup3
 // https://learn.microsoft.com/en-us/windows/win32/etw/udpip-typegroup2
 pub(super) fn network_pid(event: &EVENT_RECORD) -> Option<u32> {

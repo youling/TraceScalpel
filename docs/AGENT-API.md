@@ -17,6 +17,7 @@ TraceScalpel 以 API 为采集、核验和查询的主入口。后续 CLI、GUI�
 | 自有负载封存与读取 | `camera.record_fixture`、`camera.verify_capture`、`camera.query_events` |
 | 目标实例短窗录制 | `camera.record_target`，使用管理员入口 `tracescalpel-capture.exe`，然后由普通入口按封存 ID 核验和查询 |
 | 需要在窗内打点的观察会话 | `camera.start_capture`、`camera.capture_status`、`camera.mark`、`camera.stop_capture` |
+| 以已观测的模块加载为锚点 | `module_load` 录制类型，使用已有封存验证和显式 QPC 范围查询 |
 
 文件统计档位由 `system_survey.file_activity_profiles` 声明。`camera.survey_idle` 的 `file_activity` 可省略或选 `full`、`initiation`。调用者根据所需的文件起始或结束证据选择档位，并用响应回显和实际 ETW flags 核对。
 
@@ -38,6 +39,8 @@ TraceScalpel 以 API 为采集、核验和查询的主入口。后续 CLI、GUI�
 调用方在看到 `recording` 与 `ready_qpc` 后写起点标记，收到回执后执行动作，再写终点标记。就绪表示 ETW 消费者已打开、来源配置有效且目标实例有效，实际投递由来源回执核对。标记保存在带摘要的 ETW 回执中。普通权限读者用封存 ID 与 `marker_range: {"start":"action.start","end":"action.end"}` 查询，窗口为 `[start,end)`，也可继续使用显式 QPC 范围。标记区间和显式 QPC 区间各用一套入参。
 
 录中事件和标记由有界内存保留，本切片的持久化边界是封存。窗口内的分段落盘和中断恢复后续验收。 [Windows 能力调研](OBSERVATION-RESEARCH.md)
+
+模块加载和文件打开分别使用 `module_path_prefixes`、`file_path_prefixes`。启用 `module_load` 时须指定明确的 NT 模块目录前缀。模块行保留加载进程实例、模块路径、原始 QPC 和封存定位。采集请求可选 `measure_visibility: true`，在保留候选完成范围匹配后、序列化前另取 QPC，返回 `recorder_visible_qpc`。该时差量化来源记时到采集器该处理点的间隔。 [模块锚点与独立回读](MODULE-ANCHOR.md)
 
 ## 舰队适配边界
 

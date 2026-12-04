@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use windows_sys::Win32::System::Diagnostics::Etw::{
     EVENT_HEADER_FLAG_CLASSIC_HEADER, EVENT_RECORD, EVENT_TRACE_FLAG_DISK_FILE_IO,
-    EVENT_TRACE_FLAG_FILE_IO_INIT, EVENT_TRACE_FLAG_NETWORK_TCPIP, FileIoGuid, TcpIpGuid,
-    UdpIpGuid,
+    EVENT_TRACE_FLAG_FILE_IO_INIT, EVENT_TRACE_FLAG_IMAGE_LOAD, EVENT_TRACE_FLAG_NETWORK_TCPIP,
+    FileIoGuid, ImageLoadGuid, TcpIpGuid, UdpIpGuid,
 };
 
 use super::{GroupRequest, MAX_PINNED_THREADS, ProcessRequest, Selection, alive, invalid};
@@ -31,6 +31,7 @@ pub(crate) const LOSS_SCOPE: &str = "etw_session";
 #[serde(rename_all = "snake_case")]
 enum EventKind {
     FileOpen,
+    ModuleLoad,
     Tcp,
     Udp,
 }
@@ -39,6 +40,7 @@ impl EventKind {
     fn as_str(self) -> &'static str {
         match self {
             Self::FileOpen => "file_open",
+            Self::ModuleLoad => "module_load",
             Self::Tcp => "tcp",
             Self::Udp => "udp",
         }
@@ -47,7 +49,7 @@ impl EventKind {
     fn version(self) -> u8 {
         match self {
             Self::FileOpen => 3,
-            Self::Tcp | Self::Udp => 2,
+            Self::ModuleLoad | Self::Tcp | Self::Udp => 2,
         }
     }
 
@@ -56,6 +58,7 @@ impl EventKind {
             // DISK_FILE_IO activates the classic FileIo provider. FILE_IO_INIT
             // selects its initiation events; the completion flag stays excluded.
             Self::FileOpen => EVENT_TRACE_FLAG_DISK_FILE_IO | EVENT_TRACE_FLAG_FILE_IO_INIT,
+            Self::ModuleLoad => EVENT_TRACE_FLAG_IMAGE_LOAD,
             Self::Tcp | Self::Udp => EVENT_TRACE_FLAG_NETWORK_TCPIP,
         }
     }
@@ -69,6 +72,8 @@ impl EventKind {
         let opcode = header.EventDescriptor.Opcode;
         if opcode == 64 && equal_guid(provider, &FileIoGuid) {
             Some(Self::FileOpen)
+        } else if opcode == 10 && equal_guid(provider, &ImageLoadGuid) {
+            Some(Self::ModuleLoad)
         } else if matches!(opcode, 10..=16 | 18 | 26..=32 | 34) && equal_guid(provider, &TcpIpGuid)
         {
             Some(Self::Tcp)
@@ -89,6 +94,10 @@ pub(crate) struct Request {
     max_rows: usize,
     #[serde(default)]
     file_path_prefixes: Vec<String>,
+    #[serde(default)]
+    module_path_prefixes: Vec<String>,
+    #[serde(default)]
+    measure_visibility: bool,
 }
 
 fn plain_components(path: &str) -> bool {
@@ -162,7 +171,7 @@ impl Request {
                 ));
             }
         }
-        if !(1..=3).contains(&self.event_kinds.len())
+        if !(1..=4).contains(&self.event_kinds.len())
             || self
                 .event_kinds
                 .iter()
@@ -186,6 +195,20 @@ impl Request {
             return Err(invalid(
                 "target ETW file_path_prefixes requires the file_open event kind",
             ));
+        }
+        if self.event_kinds.contains(&EventKind::ModuleLoad) {
+            if !(1..=MAX_PREFIXES).contains(&self.module_path_prefixes.len())
+                || self
+                    .module_path_prefixes
+                    .iter()
+                    .any(|prefix| !valid_file_prefix(prefix))
+            {
+                return Err(invalid(
+                    "module_load requires 1 to 8 explicit NT directory prefixes, at most 512 bytes each",
+                ));
+            }
+        } else if !self.module_path_prefixes.is_empty() {
+            return Err(invalid("module_path_prefixes requires module_load"));
         }
         Ok(())
     }
@@ -217,6 +240,8 @@ struct Details<'a, T> {
     opcode: u8,
     version: u8,
     process_creation_filetime: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recorder_visible_qpc: Option<String>,
     #[serde(flatten)]
     metadata: T,
 }
@@ -227,11 +252,19 @@ struct FileOpen {
     issuing_thread_id: u32,
 }
 
+#[derive(Serialize)]
+struct ModuleLoad {
+    module_path: String,
+}
+
 #[derive(Default, Serialize)]
 struct Counts {
     received: u64,
     outside_selectors: u64,
     file_path_filtered: u64,
+    module_path_filtered: u64,
+    module_decoder_gap: u64,
+    visibility_clock_failure: u64,
     unselected: u64,
     unmatched_initial_thread: u64,
     unknown_owner: u64,
@@ -245,6 +278,7 @@ struct Counts {
 struct Retained {
     rows: Vec<Row>,
     max_rows: usize,
+    measure_visibility: bool,
     counts: Counts,
 }
 
@@ -253,6 +287,7 @@ impl Retained {
         Self {
             rows: Vec::with_capacity(max_rows),
             max_rows,
+            measure_visibility: false,
             counts: Counts::default(),
         }
     }
@@ -270,11 +305,23 @@ impl Retained {
         }
         let header = &event.EventHeader;
         let descriptor = header.EventDescriptor;
+        let recorder_visible_qpc = if self.measure_visibility {
+            match timebase::qpc() {
+                Ok(ticks) => Some(ticks.to_string()),
+                Err(_) => {
+                    self.counts.visibility_clock_failure += 1;
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let details = Details {
             event_id: descriptor.Id,
             opcode: descriptor.Opcode,
             version: descriptor.Version,
             process_creation_filetime: &process.creation_filetime,
+            recorder_visible_qpc,
             metadata,
         };
         let Ok(data) = serde_json::to_vec(&details) else {
@@ -318,10 +365,14 @@ impl Observer {
         };
         if event.EventHeader.EventDescriptor.Version != kind.version() {
             self.retained.counts.decoder_gap += 1;
+            if kind == EventKind::ModuleLoad {
+                self.retained.counts.module_decoder_gap += 1;
+            }
             return;
         }
         match kind {
             EventKind::FileOpen => self.file_open(event),
+            EventKind::ModuleLoad => self.module_load(event),
             EventKind::Tcp | EventKind::Udp => self.network(event, kind),
         }
     }
@@ -356,6 +407,38 @@ impl Observer {
                 open_path,
                 issuing_thread_id: tid,
             },
+        );
+    }
+
+    fn module_load(&mut self, event: &EVENT_RECORD) {
+        let Some(pid) = observe::image_load_pid(event) else {
+            self.retained.counts.unknown_owner += 1;
+            self.retained.counts.module_decoder_gap += 1;
+            return;
+        };
+        let Some(&index) = self.selection.by_pid.get(&pid) else {
+            self.retained.counts.unselected += 1;
+            return;
+        };
+        let Some(module_path) = observe::image_load_path(event) else {
+            self.retained.counts.decoder_gap += 1;
+            self.retained.counts.module_decoder_gap += 1;
+            return;
+        };
+        if !self
+            .request
+            .module_path_prefixes
+            .iter()
+            .any(|prefix| matches_path(&module_path, prefix))
+        {
+            self.retained.counts.module_path_filtered += 1;
+            return;
+        }
+        self.retained.add(
+            event,
+            EventKind::ModuleLoad,
+            &self.request.processes[index],
+            ModuleLoad { module_path },
         );
     }
 
@@ -418,6 +501,9 @@ impl Observer {
         if counts.decoder_gap != 0 {
             partial_reasons.push("decoder_gap");
         }
+        if counts.visibility_clock_failure != 0 {
+            partial_reasons.push("visibility_clock_failure");
+        }
         if counts.row_budget_dropped != 0 {
             partial_reasons.push("row_budget");
         }
@@ -468,6 +554,8 @@ impl Observer {
             "row_scope": ROW_SCOPE,
             "loss_scope": LOSS_SCOPE,
             "file_scope": file_selected.then_some("classic FileIo Create v3 initiation, attributed to pinned initial threads and filtered by literal NT OpenPath directory prefix"),
+            "module_scope": self.request.event_kinds.contains(&EventKind::ModuleLoad).then_some("classic Image_Load v2 opcode 10 only, payload PID and literal NT FileName directory prefix; excludes unload and rundown"),
+            "visibility_scope": self.request.measure_visibility.then_some("QueryPerformanceCounter sampled in callback after scope matching and before serialization; event-to-callback delay includes buffering and decoding, not action-to-event latency"),
             "network_scope": network_selected.then_some("selected classic TCP/IP and UDP/IP v2 events attributed by payload PID"),
             "sequence_order": "retained_callback_order",
         });
@@ -526,8 +614,10 @@ fn capture_inner(
     let duration = Duration::from_secs(u64::from(request.seconds));
     let selection = std::sync::Arc::new(selection);
     let ready_selection = std::sync::Arc::clone(&selection);
+    let mut retained = Retained::new(request.max_rows);
+    retained.measure_visibility = request.measure_visibility;
     let observer = Observer {
-        retained: Retained::new(request.max_rows),
+        retained,
         request,
         selection,
     };
@@ -567,6 +657,73 @@ mod tests {
             "event_kinds": ["tcp"],
             "max_rows": 1,
         })
+    }
+
+    #[test]
+    fn module_selection_is_explicit_and_load_only() {
+        let mut input = network_request();
+        input["event_kinds"] = json!(["module_load"]);
+        let request: Request = serde_json::from_value(input.clone()).unwrap();
+        assert!(request.validate().is_err());
+        input["module_path_prefixes"] = json!([PREFIX, r"\??\D:\scratch"]);
+        input["measure_visibility"] = json!(true);
+        let request: Request = serde_json::from_value(input).unwrap();
+        request.validate().unwrap();
+        assert_eq!(request.flags().required, EVENT_TRACE_FLAG_IMAGE_LOAD);
+        assert!(request.measure_visibility);
+        let mut event = EVENT_RECORD::default();
+        event.EventHeader.Flags = EVENT_HEADER_FLAG_CLASSIC_HEADER as u16;
+        event.EventHeader.ProviderId = ImageLoadGuid;
+        for opcode in [2, 3, 4] {
+            event.EventHeader.EventDescriptor.Opcode = opcode;
+            assert!(EventKind::for_event(&event).is_none());
+        }
+        event.EventHeader.EventDescriptor.Opcode = 10;
+        assert!(EventKind::for_event(&event) == Some(EventKind::ModuleLoad));
+        assert!(matches_path(
+            r"\??\D:\scratch\fixture.dll",
+            r"\??\D:\scratch"
+        ));
+        assert!(matches_path(&format!("{PREFIX}\\fixture.dll"), PREFIX));
+    }
+
+    #[test]
+    fn module_row_has_optional_visibility_sample() {
+        let event = EVENT_RECORD::default();
+        let process = ProcessRequest {
+            pid: 14,
+            creation_filetime: "1234".into(),
+        };
+        let mut retained = Retained::new(2);
+        retained.add(
+            &event,
+            EventKind::ModuleLoad,
+            &process,
+            ModuleLoad {
+                module_path: format!("{PREFIX}\\fixture.dll"),
+            },
+        );
+        retained.measure_visibility = true;
+        retained.add(
+            &event,
+            EventKind::ModuleLoad,
+            &process,
+            ModuleLoad {
+                module_path: format!("{PREFIX}\\fixture.dll"),
+            },
+        );
+        let first: Value = serde_json::from_slice(&retained.rows[0].data).unwrap();
+        let second: Value = serde_json::from_slice(&retained.rows[1].data).unwrap();
+        assert_eq!(first["process_creation_filetime"], "1234");
+        assert_eq!(first["module_path"], format!("{PREFIX}\\fixture.dll"));
+        assert!(first.get("recorder_visible_qpc").is_none());
+        assert!(
+            second["recorder_visible_qpc"]
+                .as_str()
+                .unwrap()
+                .parse::<i64>()
+                .is_ok()
+        );
     }
 
     #[test]

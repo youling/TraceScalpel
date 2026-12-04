@@ -231,7 +231,9 @@ fn handle(
                     "file_activity_profiles": ["full", "initiation"], "default_file_activity": "full"},
                 "target_recording": (!survey_only).then(|| json!({
                     "requires_elevation": true,
-                    "event_kinds": ["file_open", "tcp", "udp"],
+                    "event_kinds": ["file_open", "tcp", "udp", "module_load"],
+                    "module_path_selector": "module_path_prefixes",
+                    "visibility_measurement_option": "measure_visibility",
                     "source": "etw_target"
                 })),
                 "observation_sessions": (!survey_only).then(|| json!({
