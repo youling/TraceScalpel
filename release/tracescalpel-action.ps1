@@ -90,6 +90,7 @@ function Wait-Observation($Worker, [string]$Id, [string]$Wanted) {
     do {
         $status = Invoke-Rpc $Worker 'camera.capture_status' @{observation_id = $Id}
         if ($status.state -ceq $Wanted) { return $status }
+        if ($Wanted -ceq 'recording' -and $status.state -ceq 'failed') { return $status }
         if ($status.state -in @('sealed', 'failed')) {
             throw "Observation ended before $Wanted. $(Format-Json $status)"
         }
@@ -236,7 +237,14 @@ try {
     $opened = Invoke-Rpc $worker 'camera.start_capture' @{backend = 'sqlite'; capture = $selection}
     $id = $opened.observation_id
     if (!$id) { throw "Capture did not start. $(Format-Json $opened)" }
-    $null = Wait-Observation $worker $id 'recording'
+    $ready = Wait-Observation $worker $id 'recording'
+    if ($ready.state -ceq 'failed') {
+        if ($Agent) {
+            Format-Json $ready
+            exit 1
+        }
+        throw "Capture failed before the action. $(Format-Json $ready)"
+    }
     $identity = @{observation_id = $id}
     $label = "action:$ActionRef"
     $first = Invoke-Rpc $worker 'camera.mark' ($identity + @{marker_id = 'action.start'; label = $label})

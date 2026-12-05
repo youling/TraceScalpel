@@ -576,23 +576,26 @@ pub(crate) fn capture_controlled(
     request: Request,
     on_ready: impl FnOnce(ActiveWindow) -> io::Result<()>,
 ) -> io::Result<Capture> {
-    capture_inner(request, on_ready)
+    capture_inner(request, live_collect::BufferPool::SCOPED_TARGET, on_ready)
 }
 
 pub(crate) fn capture(request: Request) -> io::Result<Capture> {
-    capture_inner(request, |_| Ok(()))
+    capture_controlled(request, |_| Ok(()))
 }
 
 #[cfg(test)]
-pub(crate) fn capture_with_workload(
+pub(super) fn capture_with_low_reservation(
     request: Request,
     workload: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<Capture> {
-    capture_inner(request, |_| workload())
+    capture_inner(request, live_collect::BufferPool::LOW_RESERVATION, |_| {
+        workload()
+    })
 }
 
 fn capture_inner(
     request: Request,
+    buffers: live_collect::BufferPool,
     workload: impl FnOnce(ActiveWindow) -> io::Result<()>,
 ) -> io::Result<Capture> {
     request.validate()?;
@@ -624,7 +627,7 @@ fn capture_inner(
     let (observer, session) = live_collect::collect_controlled(
         flags,
         duration,
-        live_collect::BufferPool::STANDARD,
+        buffers,
         |_| {
             observer.selection.verify_live()?;
             Ok(observer)

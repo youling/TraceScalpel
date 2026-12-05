@@ -7,9 +7,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::session_capacity::{StartAttempt, StartFailure};
 use super::*;
 use windows_sys::Win32::Foundation::{
-    ERROR_CTX_CLOSE_PENDING, ERROR_INVALID_HANDLE, ERROR_WMI_INSTANCE_NOT_FOUND,
+    ERROR_CTX_CLOSE_PENDING, ERROR_INVALID_HANDLE, ERROR_NO_SYSTEM_RESOURCES,
+    ERROR_WMI_INSTANCE_NOT_FOUND,
 };
 use windows_sys::Win32::System::Diagnostics::Etw::{
     EVENT_TRACE_CONTROL, EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_CONTROL_UPDATE,
@@ -28,12 +30,32 @@ const CLOSE_GRACE: Duration = Duration::from_millis(500);
 static CAPTURE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy)]
-pub(super) struct BufferPool(u32);
+pub(super) struct BufferPool {
+    minimum: u32,
+    maximum: u32,
+    reduce_reservation_on_rejection: bool,
+}
 
 impl BufferPool {
-    pub(super) const STANDARD: Self = Self(128);
+    pub(super) const STANDARD: Self = Self {
+        minimum: 128,
+        maximum: 128,
+        reduce_reservation_on_rejection: false,
+    };
+    pub(super) const SCOPED_TARGET: Self = Self {
+        reduce_reservation_on_rejection: true,
+        ..Self::STANDARD
+    };
+    pub(super) const LOW_RESERVATION: Self = Self {
+        minimum: 8,
+        ..Self::STANDARD
+    };
     #[cfg(test)]
-    pub(super) const WIDER: Self = Self(256);
+    pub(super) const WIDER: Self = Self {
+        minimum: 256,
+        maximum: 256,
+        ..Self::STANDARD
+    };
 }
 
 #[derive(Clone, Copy)]
@@ -194,6 +216,7 @@ pub(super) struct SessionReport {
     logger_mode: &'static str,
     readiness: &'static str,
     effective_enable_flags: u32,
+    start_attempts: Vec<StartAttempt>,
     pool_after_open: Pool,
     reader_open_qpc: String,
     process_trace_call_attempt_qpc: String,
@@ -226,8 +249,8 @@ fn session_properties(guid: GUID) -> TraceProperties {
     p.properties.MaximumFileSize = 0;
     p.properties.FlushTimer = 1;
     p.properties.BufferSize = BUFFER_KIB;
-    p.properties.MinimumBuffers = BufferPool::STANDARD.0;
-    p.properties.MaximumBuffers = BufferPool::STANDARD.0;
+    p.properties.MinimumBuffers = BufferPool::STANDARD.minimum;
+    p.properties.MaximumBuffers = BufferPool::STANDARD.maximum;
     p
 }
 
@@ -259,26 +282,65 @@ struct LiveSession {
     flight: Arc<Flight>,
 }
 
+fn start_with_buffer_reservation<T>(
+    mut buffers: BufferPool,
+    deadline: Instant,
+    mut start: impl FnMut(BufferPool) -> Result<T, u32>,
+) -> io::Result<(T, Vec<StartAttempt>)> {
+    let mut attempts = Vec::with_capacity(2);
+    loop {
+        let outcome = start(buffers);
+        let status = outcome.as_ref().err().copied().unwrap_or(ERROR_SUCCESS);
+        attempts.push(StartAttempt {
+            buffer_kib: BUFFER_KIB,
+            minimum_buffers: buffers.minimum,
+            maximum_buffers: buffers.maximum,
+            win32_status: status,
+        });
+        match outcome {
+            Ok(handle) => return Ok((handle, attempts)),
+            Err(ERROR_NO_SYSTEM_RESOURCES)
+                if buffers.reduce_reservation_on_rejection && Instant::now() < deadline =>
+            {
+                buffers = BufferPool::LOW_RESERVATION;
+            }
+            Err(status) => return Err(StartFailure::from_attempts(status, attempts)),
+        }
+    }
+}
+
 impl LiveSession {
-    fn start(flight: Arc<Flight>, buffers: BufferPool) -> io::Result<Self> {
+    fn start(
+        flight: Arc<Flight>,
+        buffers: BufferPool,
+        deadline: Instant,
+    ) -> io::Result<(Self, Vec<StartAttempt>)> {
         let guid = new_guid()?;
         let name = session_name(&guid);
-        let mut properties = session_properties(guid);
-        properties.properties.MinimumBuffers = buffers.0;
-        properties.properties.MaximumBuffers = buffers.0;
-        let mut handle = CONTROLTRACE_HANDLE::default();
-        // SAFETY: The unique terminated name and complete properties allocation live for the call.
-        let status =
-            unsafe { StartTraceW(&mut handle, name.as_ptr(), (&raw mut properties).cast()) };
-        if status != ERROR_SUCCESS {
-            return Err(super::session_capacity::StartFailure::from_status(status));
-        }
-        Ok(Self {
-            id: SessionId { handle, guid },
-            name,
-            active: true,
-            flight,
-        })
+        let (handle, attempts) = start_with_buffer_reservation(buffers, deadline, |pool| {
+            let mut properties = session_properties(guid);
+            properties.properties.MinimumBuffers = pool.minimum;
+            properties.properties.MaximumBuffers = pool.maximum;
+            let mut handle = CONTROLTRACE_HANDLE::default();
+            // SAFETY: The terminated session name and the full properties allocation live for
+            // the call. Only a successful StartTraceW result transfers ownership of a handle.
+            let status =
+                unsafe { StartTraceW(&mut handle, name.as_ptr(), (&raw mut properties).cast()) };
+            if status == ERROR_SUCCESS {
+                Ok(handle)
+            } else {
+                Err(status)
+            }
+        })?;
+        Ok((
+            Self {
+                id: SessionId { handle, guid },
+                name,
+                active: true,
+                flight,
+            },
+            attempts,
+        ))
     }
 
     fn stop(&mut self) -> StopResult {
@@ -656,9 +718,14 @@ fn arm_native(session: SessionId, flags: ProviderFlags) -> io::Result<NativeArme
 
 struct Controller {
     command: Sender<StopWhen>,
-    started: Receiver<io::Result<Vec<u16>>>,
+    started: Receiver<io::Result<Started>>,
     armed: Receiver<io::Result<NativeArmed>>,
     stopped: Receiver<StopResult>,
+}
+
+struct Started {
+    name: Vec<u16>,
+    attempts: Vec<StartAttempt>,
 }
 
 impl Controller {
@@ -674,14 +741,20 @@ impl Controller {
         thread::Builder::new()
             .name("tracescalpel-etw-session".into())
             .spawn(move || {
-                let mut session = match LiveSession::start(flight, buffers) {
-                    Ok(session) => session,
-                    Err(error) => {
-                        let _ = starting.send(Err(error));
-                        return;
-                    }
-                };
-                if starting.send(Ok(session.name.clone())).is_ok()
+                let (mut session, attempts) =
+                    match LiveSession::start(flight, buffers, startup_deadline) {
+                        Ok(session) => session,
+                        Err(error) => {
+                            let _ = starting.send(Err(error));
+                            return;
+                        }
+                    };
+                if starting
+                    .send(Ok(Started {
+                        name: session.name.clone(),
+                        attempts,
+                    }))
+                    .is_ok()
                     && let Ok(StopWhen::Arm(flags)) =
                         receive_until(&commands, startup_deadline, "arming command")
                 {
@@ -815,9 +888,9 @@ pub(super) fn collect_controlled<O: Send + 'static>(
     let flight = Flight::acquire(&CAPTURE_IN_FLIGHT)?;
     let startup_deadline = Instant::now() + SETUP_LIMIT;
     let controller = Controller::start(Arc::clone(&flight), startup_deadline, buffers)?;
-    let name = receive_until(&controller.started, startup_deadline, "session start")??;
+    let started = receive_until(&controller.started, startup_deadline, "session start")??;
     let (configure, configured) = mpsc::sync_channel(1);
-    let consumer = Consumer::start(flight, name, configured, observe)?;
+    let consumer = Consumer::start(flight, started.name, configured, observe)?;
     let opened = receive_until(&consumer.opened, startup_deadline, "consumer open")??;
     if opened
         .header_frequency
@@ -962,6 +1035,7 @@ pub(super) fn collect_controlled<O: Send + 'static>(
         logger_mode: "named_system_logger_realtime",
         readiness: "reader_open; effective flags configured; source delivery not independently established",
         effective_enable_flags: native.flags,
+        start_attempts: started.attempts,
         pool_after_open: native.pool,
         reader_open_qpc: opened.opened_qpc.to_string(),
         process_trace_call_attempt_qpc: opened.call_attempt_qpc.to_string(),
@@ -997,6 +1071,66 @@ pub(super) fn collect_controlled<O: Send + 'static>(
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scoped_start_uses_a_smaller_reservation_only_after_win32_1450() {
+        use super::*;
+        let mut requested = Vec::new();
+        let (handle, attempts) = start_with_buffer_reservation(
+            BufferPool::SCOPED_TARGET,
+            Instant::now() + SETUP_LIMIT,
+            |pool| {
+                requested.push((pool.minimum, pool.maximum));
+                if requested.len() == 1 {
+                    Err(ERROR_NO_SYSTEM_RESOURCES)
+                } else {
+                    Ok(17)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(requested, [(128, 128), (8, 128)]);
+        assert_eq!(handle, 17);
+        assert_eq!(attempts[0].win32_status, ERROR_NO_SYSTEM_RESOURCES);
+        assert_eq!(attempts[1].win32_status, ERROR_SUCCESS);
+    }
+
+    #[test]
+    fn startup_failure_keeps_native_status_and_never_retries_past_policy() {
+        use super::*;
+        use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+        let now = Instant::now();
+        for (pool, deadline, native_status, count) in [
+            (
+                BufferPool::SCOPED_TARGET,
+                now + SETUP_LIMIT,
+                ERROR_NO_SYSTEM_RESOURCES,
+                2,
+            ),
+            (
+                BufferPool::SCOPED_TARGET,
+                now + SETUP_LIMIT,
+                ERROR_ACCESS_DENIED,
+                1,
+            ),
+            (BufferPool::SCOPED_TARGET, now, ERROR_NO_SYSTEM_RESOURCES, 1),
+            (
+                BufferPool::STANDARD,
+                now + SETUP_LIMIT,
+                ERROR_NO_SYSTEM_RESOURCES,
+                1,
+            ),
+        ] {
+            let error = start_with_buffer_reservation::<()>(pool, deadline, |_| Err(native_status))
+                .unwrap_err();
+            let response =
+                crate::live_capture_error_response(serde_json::Value::Null, &error, "control");
+            let failure = &response["error"]["data"]["native_failure"];
+            assert_eq!(failure["window_started"], false);
+            assert_eq!(failure["win32_status"], native_status);
+            assert_eq!(failure["attempts"].as_array().unwrap().len(), count);
+        }
+    }
+
     #[test]
     fn active_window_latches_first_stop_across_clones() {
         use super::*;

@@ -102,7 +102,7 @@ fn owned_target_recording() {
     .unwrap();
 
     let mut stimulus = None;
-    let captured = target::capture_with_workload(request, || {
+    let captured = target::capture_with_low_reservation(request, || {
         let start = timebase::qpc()?;
         let mut tcp = TcpStream::connect_timeout(&tcp_address, Duration::from_secs(1))?;
         let (mut peer, _) = listener.accept()?;
@@ -125,6 +125,11 @@ fn owned_target_recording() {
     assert!(captured.coverage_qpc.0 <= start && end < captured.coverage_qpc.1);
     let session = &captured.receipt["session"];
     assert_eq!(session["complete"], true);
+    assert_eq!(session["cleanup"], "confirmed");
+    assert_eq!(
+        session["start_attempts"],
+        json!([{"buffer_kib":16, "minimum_buffers":8, "maximum_buffers":128, "win32_status":0}]),
+    );
     for counter in ["events_lost", "realtime_buffers_lost", "log_buffers_lost"] {
         assert_eq!(session["stop_stats"][counter], 0, "{counter}");
     }

@@ -16,6 +16,8 @@ Windows x64 试用包提供 `tracescalpel-action.ps1`。使用 PowerShell 7，�
 
 Agent 使用 `-Mode Capture -Agent`。收到一行 `action_ready` 后执行自己的动作，向同一进程的 stdin 写入一行 `finish`。返回的最终 JSON 提供封存 ID 与回执路径。动作越过截止或输入中断时，仍可验证已产生的封存。只有起点的回执标为 `incomplete_action`，其回放范围显示为整段录制。
 
+原生采集在就绪前失败时，Agent 收到一行 `state: failed` 并得到非零退出码。该 JSON 保留观测 ID 及采集 API 的 `failure`，包括 Windows 启动返回码和可用的缓冲尝试记录。
+
 ## 用普通账号复验
 
 把整个封存目录交给获准的读者，里面包含 `action-handoff.json` 及清单所引用的文件。在同机可运行回执里的 `verify_command`。移动到另一台兼容机器时，使用当地试用包及收到的回执路径。
