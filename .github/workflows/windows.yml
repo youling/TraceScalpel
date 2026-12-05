@@ -146,10 +146,23 @@ jobs:
           ./validation/target_recording.ps1 -BinaryDirectory $result.extracted
           ./validation/observation_session.ps1 -BinaryDirectory $result.extracted
           Write-Host "Package commit $($result.source_commit), ZIP SHA-256 $($result.sha256)"
+      - name: Verify a packaged action handoff and independent replay
+        timeout-minutes: 3
+        run: |
+          $extract = Join-Path $env:RUNNER_TEMP 'tracescalpel-dist'
+          $package = @(Get-ChildItem -LiteralPath $extract -Directory -Filter '*-extracted')
+          if ($package.Count -ne 1) { throw 'Expected exactly one extracted Windows package' }
+          $scope = Join-Path $env:RUNNER_TEMP 'tracescalpel-owned-action'
+          ./validation/action_handoff.ps1 -ActionScript (Join-Path $package[0].FullName 'tracescalpel-action.ps1') -BinaryDirectory $package[0].FullName -OutputDirectory $scope
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: TraceScalpel-windows-x64
           path: |
             ${{ runner.temp }}/tracescalpel-dist/*.zip
             ${{ runner.temp }}/tracescalpel-dist/*.zip.sha256
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TraceScalpel-owned-action-handoff
+          path: ${{ runner.temp }}/tracescalpel-owned-action
           if-no-files-found: error

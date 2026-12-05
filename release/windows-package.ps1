@@ -39,11 +39,12 @@ try {
     foreach ($file in @('LICENSE', 'Cargo.lock', 'rust-toolchain.toml')) {
         Copy-Item -LiteralPath $file -Destination $stage
     }
-    foreach ($file in @('AGENT-API.md', 'WINDOWS-MVP.md', 'WINDOWS-DISTRIBUTION.md', 'MODULE-ANCHOR.md', 'OBSERVATION-RESEARCH.md')) {
+    foreach ($file in @('AGENT-API.md', 'WINDOWS-MVP.md', 'WINDOWS-DISTRIBUTION.md', 'MODULE-ANCHOR.md', 'OBSERVATION-RESEARCH.md', 'ACTION-HANDOFF.md')) {
         Copy-Item -LiteralPath (Join-Path 'docs' $file) -Destination $documents
     }
     $validation = [IO.Directory]::CreateDirectory((Join-Path $stage 'validation')).FullName
     Copy-Item -LiteralPath 'validation/anchor_report.py' -Destination $validation
+    Copy-Item -LiteralPath 'release/tracescalpel-action.ps1' -Destination $stage
 
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
     $dumpbin = & $vswhere -latest -products '*' -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' |
