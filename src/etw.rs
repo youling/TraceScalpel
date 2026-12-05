@@ -430,6 +430,12 @@ pub fn run_owned_in(dir: &Path) -> io::Result<EtwFixture> {
 #[cfg(test)]
 mod benchmark;
 
+mod live_collect;
+pub(crate) mod live_survey;
+mod observe;
+mod schema;
+pub(crate) mod session_capacity;
+
 #[cfg(test)]
 mod system_probe;
 

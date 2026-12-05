@@ -69,13 +69,18 @@ pub fn inspect() -> io::Result<StartupStatus> {
     })
 }
 
-pub fn capture_preflight() -> io::Result<()> {
+pub(crate) fn require_elevation() -> io::Result<()> {
     if !token_elevated()? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "live capture entry requires an elevated Windows token at startup",
         ));
     }
+    Ok(())
+}
+
+pub fn capture_preflight() -> io::Result<()> {
+    require_elevation()?;
     volume::inspect(&evidence_directory()?)?;
     Ok(())
 }

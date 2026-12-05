@@ -4,7 +4,11 @@ High-precision Windows tracing for AI agents.
 
 ## Windows prototype
 
-TraceScalpel starts as a headless executable. Its current fixture measures five
+TraceScalpel is API First. Agent clients call its headless JSON-RPC interface.
+The [Agent API contract](docs/AGENT-API.md) covers discovery, compatible artifacts
+and invocation on a managed node.
+
+Its current fixture measures five
 operations it performs itself: SHA-256 hashing of the executable file, an
 application marker, an anonymous pipe exchange, a localhost TCP exchange, and a
 temporary file write, read, and cleanup. Each event has a process ID, a
@@ -29,8 +33,8 @@ cargo build --locked
 
 Send one UTF-8 JSON-RPC 2.0 request per line. The executable returns one
 newline-delimited response per request with an ID and keeps diagnostics on
-stderr. Requests are limited to 65,536 bytes before the line feed. Omit
-`params` or pass an empty object. Batches are unsupported. For a fixture run
+stderr. Requests are limited to 65,536 bytes before the line feed. For capability
+discovery and the self-reporting fixture, omit `params` or pass `{}`. Batches are unsupported. For a fixture run
 whose result you need, include an ID and wait for its response before ending
 the process. A successful result contains `schema_version`, `capture_id`,
 `clock`, and `events`. A fixture failure returns error `-32603` with
@@ -42,13 +46,17 @@ process to choose its scratch location.
 
 Run the Windows subprocess integration tests with `cargo test --locked`.
 
-The evidence MVP also seals private ETL and reads it through SQLite WAL,
-binary segments, or redb. See the [Windows evidence MVP](docs/WINDOWS-MVP.md)
+On Windows, the elevated capture entry supports a short ETW window for selected
+process instances and event kinds. It seals filtered file-open or TCP/UDP
+metadata and the session receipt. A separate reader verifies the capture and
+queries it by ID through SQLite WAL, binary segments, or redb. The owned fixture
+also supports private ETL. See the [Windows evidence MVP](docs/WINDOWS-MVP.md)
 for the API, local clock contract, and comparison measurements.
 
 ## Design and verification
 
 - [Architecture and evidence flow](docs/ARCHITECTURE.md)
+- [Windows x64 package and recovery](docs/WINDOWS-DISTRIBUTION.md)
 - [Tracing tool and licensing research](docs/RESEARCH.md)
 - [Windows capture, clocks and agent protocol research](docs/WINDOWS-FRONTIER.md)
 - [Burst handling and local storage research](docs/BURST-STORAGE.md)

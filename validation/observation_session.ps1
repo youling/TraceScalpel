@@ -1,0 +1,193 @@
+param([string]$BinaryDirectory = 'target/debug')
+
+$ErrorActionPreference = 'Stop'
+$captureExe = (Resolve-Path -LiteralPath (Join-Path $BinaryDirectory 'tracescalpel-capture.exe')).Path
+$readerExe = (Resolve-Path -LiteralPath (Join-Path $BinaryDirectory 'tracescalpel.exe')).Path
+$root = [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) "tracescalpel-observation-$([guid]::NewGuid())")).FullName
+$env:TRACESCALPEL_EVIDENCE_DIR = $root
+
+function Invoke-Control([string]$Method, $Parameters) {
+    $message = @{jsonrpc = '2.0'; id = $Method; method = $Method; params = $Parameters} |
+        ConvertTo-Json -Depth 8 -Compress
+    $worker.StandardInput.WriteLine($message)
+    $worker.StandardInput.Flush()
+    $pending = $worker.StandardOutput.ReadLineAsync()
+    if (!$pending.Wait([TimeSpan]::FromSeconds(10))) { throw "Timed out waiting for $Method." }
+    $reply = $pending.Result | ConvertFrom-Json
+    if ($reply.error -or $reply.id -ne $Method -or !$reply.result) {
+        throw "Failed $Method with $($reply | ConvertTo-Json -Depth 8 -Compress)."
+    }
+    $reply.result
+}
+
+function Wait-State([string]$Wanted) {
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $status = Invoke-Control 'camera.capture_status' $identity
+        if ($status.state -eq $Wanted) { return $status }
+        if ($status.state -in @('sealed', 'failed')) {
+            throw "Ended before $Wanted with $($status | ConvertTo-Json -Depth 7 -Compress)."
+        }
+        Start-Sleep -Milliseconds 50
+    } while ($deadline.Elapsed.TotalSeconds -lt 12)
+    throw "Timed out waiting for $Wanted."
+}
+
+function Exchange-OwnedBytes {
+    $payload = [byte[]]::new(64)
+    $readback = [byte[]]::new($payload.Length)
+    $clientStream.Write($payload)
+    $serverStream.ReadExactly($readback)
+    $serverStream.Write($payload)
+    $clientStream.ReadExactly($readback)
+}
+
+function Read-Page($Parameters) {
+    $request = @{jsonrpc = '2.0'; id = 1; method = 'camera.query_events'; params = $Parameters}
+    $reply = $request | ConvertTo-Json -Depth 9 -Compress | & $readerExe | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $reply.error -or $reply.id -ne 1 -or !$reply.result) {
+        throw "Independent reader failed: $($reply | ConvertTo-Json -Depth 8 -Compress)"
+    }
+    $reply.result
+}
+
+$listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+$client = [Net.Sockets.TcpClient]::new()
+$server = $null
+$worker = $null
+try {
+    # This connection is already established when the capture is requested.
+    $listener.Start()
+    $port = $listener.LocalEndpoint.Port
+    $client.Connect([Net.IPAddress]::Loopback, $port)
+    $server = $listener.AcceptTcpClient()
+    $clientPort = $client.Client.LocalEndPoint.Port
+    foreach ($socket in @($client, $server)) {
+        $socket.NoDelay = $true
+        $socket.ReceiveTimeout = 2000
+        $socket.SendTimeout = 2000
+    }
+    $clientStream = $client.GetStream()
+    $serverStream = $server.GetStream()
+    Exchange-OwnedBytes
+
+    $startup = [Diagnostics.ProcessStartInfo]::new($captureExe)
+    $startup.UseShellExecute = $false
+    $startup.RedirectStandardInput = $true
+    $startup.RedirectStandardOutput = $true
+    $startup.RedirectStandardError = $true
+    $worker = [Diagnostics.Process]::Start($startup)
+    $stderr = $worker.StandardError.ReadToEndAsync()
+    $filetime = (Get-Process -Id $PID).StartTime.ToFileTimeUtc()
+    $params = @{
+        backend = 'sqlite'
+        capture = @{
+            seconds = 20
+            processes = @(@{pid = $PID; creation_filetime = $filetime.ToString()})
+            event_kinds = @('tcp')
+            max_rows = 512
+        }
+    }
+    $opened = Invoke-Control 'camera.start_capture' $params
+    if ($opened.state -ne 'starting' -or $opened.ready_qpc -or !$opened.observation_id) {
+        throw 'Start did not return a pending observation.'
+    }
+    $identity = @{observation_id = $opened.observation_id}
+    $ready = Wait-State 'recording'
+    if (!$ready.ready_qpc -or [long]$ready.ready_qpc -lt [long]$ready.window.start_qpc) {
+        throw 'Missing ready receipt in the native observation window.'
+    }
+
+    Exchange-OwnedBytes
+    Start-Sleep -Milliseconds 100
+    $startParams = $identity + @{marker_id = 'action.start'; label = 'owned-work'}
+    $start = Invoke-Control 'camera.mark' $startParams
+    $retry = Invoke-Control 'camera.mark' $startParams
+    if ($start.persistence -ne 'pending_seal' -or $start.marker.qpc -cne $retry.marker.qpc) {
+        throw 'Marker retry changed the original QPC or durability.'
+    }
+    foreach ($iteration in 1..4) { Exchange-OwnedBytes }
+    Start-Sleep -Milliseconds 100
+    $end = Invoke-Control 'camera.mark' ($identity + @{marker_id = 'action.end'})
+    Exchange-OwnedBytes
+    Start-Sleep -Milliseconds 100
+    $stopped = Invoke-Control 'camera.stop_capture' $identity
+    $stopRetry = Invoke-Control 'camera.stop_capture' $identity
+    if ($stopped.state -notin @('draining', 'sealing', 'sealed') -or
+        $stopped.stop_qpc -cne $stopRetry.stop_qpc -or
+        [long]$stopped.stop_qpc -ge [long]$ready.window.deadline_qpc -or
+        [long]$stopped.stop_qpc -le [long]$end.marker.qpc) {
+        throw 'The first stop did not latch an early cutoff.'
+    }
+    $sealed = Wait-State 'sealed'
+    $afterSeal = Invoke-Control 'camera.mark' $startParams
+    if (!$sealed.capture_id -or $sealed.marker_count -ne 2 -or
+        $afterSeal.persistence -ne 'sealed' -or $afterSeal.marker.qpc -cne $start.marker.qpc) {
+        throw 'The capture did not seal its original two markers.'
+    }
+
+    $range = @{
+        capture_id = $sealed.capture_id
+        process_id = $PID
+        marker_range = @{start = 'action.start'; end = 'action.end'}
+        limit = 128
+    }
+    $page = Read-Page $range
+    $whole = Read-Page @{capture_id = $sealed.capture_id; process_id = $PID; limit = 128}
+    if ($page.next_cursor -or $whole.next_cursor -or $page.marker_range.start -cne 'action.start') {
+        throw 'Unexpected query range or page bounds.'
+    }
+    $events = @($whole.events | Where-Object {
+        $_.kind -eq 'tcp' -and $_.details.opcode -in @(10, 11) -and
+        $_.details.source_port -in @($port, $clientPort) -and
+        $_.details.destination_port -in @($port, $clientPort) -and
+        $_.details.source_port -ne $_.details.destination_port
+    })
+    $expected = @($events | Where-Object {
+        [long]$_.qpc -ge [long]$start.marker.qpc -and [long]$_.qpc -lt [long]$end.marker.qpc
+    })
+    $actual = @($page.events | Where-Object sequence -in $events.sequence)
+    if ($expected.Count -eq 0 -or $expected.Count -ne $actual.Count -or
+        ($expected.sequence -join ',') -cne ($actual.sequence -join ',') -or
+        10 -notin $actual.details.opcode -or 11 -notin $actual.details.opcode -or
+        !($events | Where-Object { [long]$_.qpc -lt [long]$start.marker.qpc }) -or
+        !($events | Where-Object { [long]$_.qpc -ge [long]$end.marker.qpc })) {
+        throw 'Marker query disagrees with the established TCP connection and the pre/post controls.'
+    }
+    $controlReceipt = Get-Content -LiteralPath (Join-Path $root "$($sealed.capture_id)/etw-receipt.json") -Raw |
+        ConvertFrom-Json
+    if ($controlReceipt.session.cleanup -ne 'confirmed' -or
+        $controlReceipt.session.complete -ne $true) {
+        throw 'Expected a complete native stop, drain and closure for the control.'
+    }
+    Write-Host "Independent reader confirmed $($actual.Count) marked TCP send/receive events on the established connection."
+
+    $params.capture.processes[0].creation_filetime = ($filetime + 1).ToString()
+    $rejected = Invoke-Control 'camera.start_capture' $params
+    $identity = @{observation_id = $rejected.observation_id}
+    $failed = Wait-State 'failed'
+    if ($failed.ready_qpc -or $failed.capture_id -or !$failed.failure) {
+        throw 'An invalid process instance acquired readiness or sealed.'
+    }
+    Write-Host 'A stale creation FILETIME produced a failed status without readiness.'
+    $worker.StandardInput.Close()
+    if (!$worker.WaitForExit(5000) -or $worker.ExitCode -ne 0) {
+        throw 'Observation worker exited unsuccessfully.'
+    }
+}
+finally {
+    if ($worker) {
+        if (!$worker.HasExited) {
+            $worker.StandardInput.Close()
+            if (!$worker.WaitForExit(7000)) { $worker.Kill(); $worker.WaitForExit() }
+        }
+        if ($stderr.IsCompleted -and $stderr.Result) { Write-Host $stderr.Result }
+        $worker.Dispose()
+    }
+    if ($server) { $server.Dispose() }
+    $client.Dispose()
+    $listener.Stop()
+    if ((Resolve-Path -LiteralPath $root).Path -eq $root) {
+        [IO.Directory]::Delete($root, $true)
+    }
+}

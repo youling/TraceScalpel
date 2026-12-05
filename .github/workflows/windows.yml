@@ -37,3 +37,119 @@ jobs:
           if (-not ($control -match '^test result: ok\. 1 passed;')) {
             throw 'Expected one passing native system ETW test'
           }
+      - name: Verify the stats-only real-time ETW survey
+        timeout-minutes: 3
+        env:
+          TRACESCALPEL_SYSTEM_ETW_CONTROL: "1"
+        run: |
+          cargo test --locked --lib owned_realtime_stats_control -- --ignored --nocapture --test-threads=1 2>&1 |
+            Tee-Object -Variable survey
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not ($survey -match '^test result: ok\. 1 passed;')) {
+            throw 'Expected one passing stats-only real-time ETW test'
+          }
+      - name: Verify the multi-source ETW survey
+        timeout-minutes: 3
+        env:
+          TRACESCALPEL_SYSTEM_ETW_CONTROL: "1"
+        run: |
+          cargo test --locked --lib owned_idle_system_survey -- --ignored --nocapture --test-threads=1 2>&1 |
+            Tee-Object -Variable control
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not ($control -match '^test result: ok\. 1 passed;')) {
+            throw 'Expected one passing multi-source ETW test'
+          }
+          cargo build --locked --bin tracescalpel-capture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $request = '{"jsonrpc":"2.0","id":1,"method":"camera.survey_idle","params":{"seconds":1,"whole_system":true}}'
+          $response = $request | .\target\debug\tracescalpel-capture.exe --survey | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($response.result.schema_version -ne 'trace_scalpel.system_etw_survey.v1' -or $response.result.file_activity -ne 'full' -or $response.result.session.trace_file_configured -ne $false) {
+            throw "Missing counts-only survey result: $($response | ConvertTo-Json -Depth 5 -Compress)"
+          }
+          Write-Host 'The survey entry point returned an aggregate result without an ETL destination.'
+      - name: Verify the ordinary ETW process provider control
+        timeout-minutes: 3
+        env:
+          TRACESCALPEL_ORDINARY_ETW_CONTROL: "1"
+        run: |
+          cargo test --locked --lib etw::system_probe::ordinary::owned_ordinary_realtime_process_control -- --ignored --exact --nocapture 2>&1 |
+            Tee-Object -Variable ordinary
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not ($ordinary -match '^test result: ok\. 1 passed;')) {
+            throw 'Expected exactly one ordinary ETW control test'
+          }
+      - name: Compare ETW file activity profiles
+        timeout-minutes: 3
+        env:
+          TRACESCALPEL_FILE_PROFILE_CONTROL: "1"
+        run: |
+          cargo test --locked --lib etw::live_survey::file_profile_control::owned_file_profile_comparison -- --exact --ignored --nocapture 2>&1 |
+            Tee-Object -Variable fileControl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not ($fileControl -match '^test result: ok\. 1 passed;')) {
+            throw 'Expected exactly one ETW file activity comparison'
+          }
+          $request = '{"jsonrpc":"2.0","id":"file-profile","method":"camera.survey_idle","params":{"seconds":1,"whole_system":true,"file_activity":"initiation"}}'
+          $response = $request | .\target\debug\tracescalpel-capture.exe --survey | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($response.id -ne 'file-profile' -or $response.result.file_activity -ne 'initiation' -or $response.result.session.complete -ne $true -or ($response.result.session.effective_enable_flags -band 0x02000000) -ne 0) {
+            throw "Missing initiation profile response: $($response | ConvertTo-Json -Depth 5 -Compress)"
+          }
+          Write-Host 'The Agent API selected initiation and Windows excluded file completion.'
+      - name: Verify scoped ETW recording and sealed query
+        timeout-minutes: 3
+        env:
+          TRACESCALPEL_TARGET_RECORD_CONTROL: "1"
+        run: |
+          cargo test --locked --lib etw::live_survey::target_control::owned_target_recording -- --exact --ignored --nocapture 2>&1 |
+            Tee-Object -Variable targetControl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not ($targetControl -match '^test result: ok\. 1 passed;')) {
+            throw 'Expected exactly one native scoped ETW control test'
+          }
+          cargo build --locked --bins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./validation/target_recording.ps1
+      - name: Verify the observation API on an established TCP connection
+        timeout-minutes: 3
+        run: ./validation/observation_session.ps1
+      - name: Verify module anchors under quiet and parallel workload
+        timeout-minutes: 5
+        run: |
+          $directory = Join-Path $env:RUNNER_TEMP 'tracescalpel-module-anchor'
+          ./validation/module_anchor_capture.ps1 -BinaryDirectory target/debug -OutputDirectory $directory
+          $report = python -B validation/anchor_receipt.py ./target/debug/tracescalpel.exe $directory
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report | Set-Content -LiteralPath (Join-Path $directory 'receipt.json') -Encoding utf8
+          Write-Host $report
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TraceScalpel-owned-module-anchor-evidence
+          path: ${{ runner.temp }}/tracescalpel-module-anchor
+          if-no-files-found: error
+  portable:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: test
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Build portable Windows x64 package and verify extracted files
+        run: |
+          $result = ./release/windows-package.ps1 -ArtifactDirectory (Join-Path $env:RUNNER_TEMP 'tracescalpel-dist') |
+            ConvertFrom-Json
+          if ($result.source_commit -ne (git rev-parse HEAD)) { throw 'Package source identity mismatch' }
+          ./validation/target_recording.ps1 -BinaryDirectory $result.extracted
+          ./validation/observation_session.ps1 -BinaryDirectory $result.extracted
+          Write-Host "Package commit $($result.source_commit), ZIP SHA-256 $($result.sha256)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TraceScalpel-windows-x64
+          path: |
+            ${{ runner.temp }}/tracescalpel-dist/*.zip
+            ${{ runner.temp }}/tracescalpel-dist/*.zip.sha256
+          if-no-files-found: error
