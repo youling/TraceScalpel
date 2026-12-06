@@ -92,7 +92,8 @@ try {
     $sourcePort = $sender.Client.LocalEndPoint.Port
     $destination = $receiver.Client.LocalEndPoint
     $worker = Start-Action @('-Mode', 'Capture', '-BinaryDirectory', $BinaryDirectory, '-EvidenceDirectory', $root,
-        '-TargetPid', "$PID", '-ActionRef', 'owned-udp', '-Seconds', '12', '-EventKind', 'udp', '-SampleKind', 'synthetic', '-Agent')
+        '-TargetPid', "$PID", '-ActionRef', 'owned-udp', '-Seconds', '12', '-ModulesJson',
+        '[{"id":"windows.etw.udp"}]', '-SampleKind', 'synthetic', '-Agent')
     $stderr = $worker.StandardError.ReadToEndAsync()
     $ready = Read-Message $worker 'action_ready' 20
     if (!$ready.observation_id -or !$ready.start_qpc) { throw 'Missing action start identity or QPC.' }
