@@ -106,6 +106,14 @@ impl CapacitySnapshot {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(super) struct StartAttempt {
+    pub(super) buffer_kib: u32,
+    pub(super) minimum_buffers: u32,
+    pub(super) maximum_buffers: u32,
+    pub(super) win32_status: u32,
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct StartFailure {
     phase: &'static str,
@@ -113,15 +121,23 @@ pub(crate) struct StartFailure {
     window_started: bool,
     pub(crate) win32_status: u32,
     capacity: Option<CapacitySnapshot>,
+    attempts: Vec<StartAttempt>,
 }
 
 impl StartFailure {
-    pub(super) fn from_status(status: u32) -> io::Error {
-        let capacity = (status == ERROR_NO_SYSTEM_RESOURCES).then(CapacitySnapshot::query);
-        Self::with_capacity(status, capacity)
+    pub(super) fn from_attempts(status: u32, attempts: Vec<StartAttempt>) -> io::Error {
+        let capacity = attempts
+            .iter()
+            .any(|attempt| attempt.win32_status == ERROR_NO_SYSTEM_RESOURCES)
+            .then(CapacitySnapshot::query);
+        Self::with_capacity(status, capacity, attempts)
     }
 
-    fn with_capacity(status: u32, capacity: Option<CapacitySnapshot>) -> io::Error {
+    fn with_capacity(
+        status: u32,
+        capacity: Option<CapacitySnapshot>,
+        attempts: Vec<StartAttempt>,
+    ) -> io::Error {
         let resources = status == ERROR_NO_SYSTEM_RESOURCES;
         let detail = Self {
             phase: "start_trace",
@@ -133,6 +149,7 @@ impl StartFailure {
             window_started: false,
             win32_status: status,
             capacity,
+            attempts,
         };
         io::Error::new(io::Error::from_raw_os_error(status as i32).kind(), detail)
     }
@@ -169,6 +186,20 @@ mod tests {
                 visible_sessions_with_system_markers: Some(7),
                 visibility: "caller_visible_nonprivate_sessions",
             }),
+            vec![
+                StartAttempt {
+                    buffer_kib: 16,
+                    minimum_buffers: 128,
+                    maximum_buffers: 128,
+                    win32_status: ERROR_NO_SYSTEM_RESOURCES,
+                },
+                StartAttempt {
+                    buffer_kib: 16,
+                    minimum_buffers: 8,
+                    maximum_buffers: 128,
+                    win32_status: ERROR_NO_SYSTEM_RESOURCES,
+                },
+            ],
         );
         let response = crate::survey_error_response(json!("survey"), &failure);
         let data = &response["error"]["data"];
@@ -188,11 +219,25 @@ mod tests {
             ERROR_MORE_DATA
         );
         assert_eq!(native["capacity"]["visible_sessions_examined"], 64);
+        assert_eq!(native["attempts"][0]["minimum_buffers"], 128);
+        assert_eq!(native["attempts"][1]["minimum_buffers"], 8);
+        assert_eq!(
+            native["attempts"][1]["win32_status"],
+            ERROR_NO_SYSTEM_RESOURCES
+        );
     }
 
     #[test]
     fn native_rejection_stays_distinct_from_request_validation() {
-        let failure = StartFailure::from_status(ERROR_INVALID_PARAMETER);
+        let failure = StartFailure::from_attempts(
+            ERROR_INVALID_PARAMETER,
+            vec![StartAttempt {
+                buffer_kib: 16,
+                minimum_buffers: 128,
+                maximum_buffers: 128,
+                win32_status: ERROR_INVALID_PARAMETER,
+            }],
+        );
         let response = crate::survey_error_response(json!(1), &failure);
         assert_eq!(response["error"]["code"], -32011);
         assert_eq!(
