@@ -219,7 +219,7 @@ fn handle(
                 ][..] } else { &[
                     "camera.capabilities", "camera.run_fixture", "camera.record_fixture",
                     "camera.verify_capture", "camera.query_events", "camera.inspect_storage",
-                    "camera.survey_idle", "camera.record_target", "camera.start_capture",
+                    "camera.survey_idle", "camera.record_target", "camera.start_capture", "camera.plan_capture",
                     "camera.capture_status", "camera.mark", "camera.stop_capture"
                 ][..] },
                 "storage_backends": if survey_only { &[][..] } else { &["sqlite", "segments", "redb"][..] },
@@ -231,7 +231,9 @@ fn handle(
                     "file_activity_profiles": ["full", "initiation"], "default_file_activity": "full"},
                 "target_recording": (!survey_only).then(|| json!({
                     "requires_elevation": true,
-                    "event_kinds": ["file_open", "tcp", "udp", "module_load"],
+                    "event_kinds": live_survey::target::event_kind_names(),
+                    "modules": live_survey::target::module_catalog(),
+                    "plan_method": "camera.plan_capture",
                     "module_path_selector": "module_path_prefixes",
                     "visibility_measurement_option": "measure_visibility",
                     "source": "etw_target"
@@ -295,6 +297,15 @@ fn handle(
         ) if !respond => return None,
         ("camera.survey_idle", _) => survey_response(id, object.get("params")),
         ("camera.record_target", _) => target_record_response(id, object.get("params")),
+        ("camera.plan_capture", _) => evidence_response(
+            id,
+            object.get("params"),
+            |request: evidence::TargetRecordRequest| {
+                let mut plan = request.capture.plan()?;
+                plan["backend"] = json!(request.backend);
+                Ok(plan)
+            },
+        ),
         ("camera.start_capture", _) => evidence_response(id, object.get("params"), |request| {
             observations.start(request)
         }),

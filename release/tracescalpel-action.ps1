@@ -7,6 +7,7 @@ param(
     [ValidatePattern('^[A-Za-z0-9_.:-]{1,96}$')][string]$ActionRef,
     [ValidateRange(5, 60)][int]$Seconds = 30,
     [ValidateSet('tcp', 'udp', 'file_open', 'module_load')][string[]]$EventKind = @('tcp', 'udp'),
+    [string]$ModulesJson,
     [string[]]$FilePathPrefix,
     [string[]]$ModulePathPrefix,
     [ValidateSet('field', 'synthetic')][string]$SampleKind = 'field',
@@ -21,6 +22,15 @@ $utf8 = [Text.UTF8Encoding]::new($false)
 $BinaryDirectory = (Get-Item -LiteralPath $BinaryDirectory).FullName
 $readerPath = (Get-Item -LiteralPath (Join-Path $BinaryDirectory 'tracescalpel.exe')).FullName
 $account = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$modules = $null
+if ($PSBoundParameters.ContainsKey('ModulesJson')) {
+    if ($PSBoundParameters.ContainsKey('EventKind') -or $PSBoundParameters.ContainsKey('FilePathPrefix') -or
+        $PSBoundParameters.ContainsKey('ModulePathPrefix')) {
+        throw '-ModulesJson uses its own per-module options.'
+    }
+    $modules = ConvertFrom-Json -InputObject $ModulesJson -AsHashtable -NoEnumerate
+    if ($modules -isnot [array] -or $modules.Count -eq 0) { throw '-ModulesJson requires a nonempty JSON array.' }
+}
 
 function Format-Json($Value) {
     ConvertTo-Json -InputObject $Value -Depth 24 -Compress
@@ -150,9 +160,9 @@ function Get-CaptureCommand {
     $words = @('&', (Quote-Word $PSCommandPath), '-Mode Capture',
         '-BinaryDirectory', (Quote-Word $BinaryDirectory),
         '-EvidenceDirectory', (Quote-Word $root), '-TargetPid', ($TargetPid -join ','),
-        '-ActionRef', (Quote-Word $ActionRef), '-Seconds', $Seconds,
-        '-EventKind', (($EventKind | ForEach-Object { Quote-Word $_ }) -join ','),
-        '-SampleKind', $SampleKind)
+        '-ActionRef', (Quote-Word $ActionRef), '-Seconds', $Seconds, '-SampleKind', $SampleKind)
+    if ($modules) { $words += '-ModulesJson', (Quote-Word (Format-Json $modules)) }
+    else { $words += '-EventKind', (($EventKind | ForEach-Object { Quote-Word $_ }) -join ',') }
     if ($FilePathPrefix) { $words += '-FilePathPrefix', (($FilePathPrefix | ForEach-Object { Quote-Word $_ }) -join ',') }
     if ($ModulePathPrefix) { $words += '-ModulePathPrefix', (($ModulePathPrefix | ForEach-Object { Quote-Word $_ }) -join ',') }
     if ($Agent) { $words += '-Agent' }
@@ -227,7 +237,9 @@ try {
         $process = Get-Process -Id $targetId
         @{pid = $process.Id; creation_filetime = $process.StartTime.ToFileTimeUtc().ToString([cultureinfo]::InvariantCulture)}
     })
-    $selection = @{seconds = $Seconds; processes = $targets; event_kinds = $EventKind; max_rows = 8192}
+    $selection = @{seconds = $Seconds; processes = $targets; max_rows = 8192}
+    if ($modules) { $selection.modules = $modules }
+    else { $selection.event_kinds = $EventKind }
     if ($FilePathPrefix) { $selection.file_path_prefixes = $FilePathPrefix }
     if ($ModulePathPrefix) { $selection.module_path_prefixes = $ModulePathPrefix }
     $worker = Start-Endpoint (Get-Item -LiteralPath $capturePath).FullName $root

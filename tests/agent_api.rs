@@ -183,6 +183,91 @@ struct EvidenceClient {
     output: mpsc::Receiver<String>,
 }
 
+#[test]
+fn capture_module_selection_is_explicit_and_plans_without_starting() {
+    let scratch = Scratch::new();
+    let mut client = EvidenceClient::start(&scratch);
+    let capability = client.call("camera.capabilities", json!({}));
+    let capability = &capability["result"];
+    let modules = capability["target_recording"]["modules"]
+        .as_array()
+        .unwrap();
+    assert_eq!(modules.len(), 4);
+    assert!(modules.iter().all(|item| {
+        item["version"] == 1
+            && item["adapter"] == "windows.etw.system_logger"
+            && item["requires_elevation"] == true
+    }));
+    assert_eq!(
+        capability["target_recording"]["plan_method"],
+        "camera.plan_capture"
+    );
+    let path = r"\??\C:\synthetic";
+    let base = json!({
+        "backend": "segments",
+        "capture": {
+            "seconds": 5,
+            "processes": [{"pid": 19, "creation_filetime": "1234"}],
+            "max_rows": 64
+        }
+    });
+    let mut explicit = base.clone();
+    explicit["capture"]["modules"] = json!([
+        {"id": "windows.etw.udp"},
+        {"id": "windows.etw.file_open", "options": {"path_prefixes": [path]}}
+    ]);
+    let mut legacy = base.clone();
+    legacy["capture"]["event_kinds"] = json!(["udp", "file_open"]);
+    legacy["capture"]["file_path_prefixes"] = json!([path]);
+    let planned = client.call("camera.plan_capture", explicit.clone());
+    assert_eq!(client.call("camera.plan_capture", legacy), planned);
+    let plan = &planned["result"];
+    assert_eq!(plan["state"], "planned");
+    assert_eq!(plan["backend"], "segments");
+    assert_eq!(
+        plan["capture_permission"],
+        if capability["runtime"]["token_elevated"] == true {
+            "elevated"
+        } else {
+            "needs_elevation"
+        }
+    );
+    assert_eq!(plan["max_rows"], 64);
+    assert_eq!(
+        plan["modules"],
+        json!([
+            {"id": "windows.etw.udp", "version": 1, "options": {}},
+            {"id": "windows.etw.file_open", "version": 1, "options": {"path_prefixes": [path]}}
+        ])
+    );
+    explicit["capture"]["event_kinds"] = json!(["udp"]);
+    assert_eq!(
+        client.call("camera.plan_capture", explicit)["error"]["code"],
+        -32602
+    );
+    for selection in [
+        json!([]),
+        json!([{"id": "windows.uia.window"}]),
+        json!([{"id": "windows.etw.tcp"}, {"id": "windows.etw.tcp"}]),
+        json!([{"id": "windows.etw.udp", "options": {"path_prefixes": [path]}}]),
+        json!([{"id": "windows.etw.udp", "options": []}]),
+        json!([{"id": "windows.etw.file_open"}]),
+        json!([{"id": "windows.etw.file_open", "options": {"path_prefixes": ["*"]}}]),
+    ] {
+        let mut invalid = base.clone();
+        invalid["capture"]["modules"] = selection;
+        assert_eq!(
+            client.call("camera.plan_capture", invalid.clone())["error"]["code"],
+            -32602
+        );
+        assert_eq!(
+            client.call("camera.start_capture", invalid)["error"]["code"],
+            -32602
+        );
+    }
+    assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
+}
+
 impl EvidenceClient {
     fn start(root: &Scratch) -> Self {
         let mut child = OwnedChild(

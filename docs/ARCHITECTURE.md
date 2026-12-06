@@ -65,3 +65,21 @@ flowchart LR
 **证据口径。** 用频率、启动域、校准样本区间与误差保存 QPC 原始 tick。同一数值或不确定区间相交时保留排序不确定。进程身份包含 host/boot/PID/开始证据，基线枚举无法区分 PID 复用时保留未知。文件 IO、页/WAL 变化、逻辑提交和业务含义分级。ETL/PML 或其他原件保留 hash 和稳定 locator，传感器各自记可用区间、计数与空缺，分析导出能反查到原件。 [QPC 时间戳](https://learn.microsoft.com/en-us/windows/win32/sysinfo/acquiring-high-resolution-time-stamps) · [SQLite WAL 格式](https://www.sqlite.org/fileformat2.html#walformat)
 
 **验收。** 按合成 [验证计划](VALIDATION.md) 对账，按 [原生 ETW 基线](https://github.com/youling/TraceScalpel/issues/3) 验证原件、覆盖、时钟和扰动。生产 Recorder 语言由同条件测量决定。
+
+## 采集模块
+
+参考 DSH 将可复用能力与按次组合配置分开的做法，调用方用 API 查询已注册模块，并在每次录制前提交模块和各自配置。现阶段模块随 Windows 构建发布。调用方可独立选择文件打开、模块加载、TCP 和 UDP。 [DSH 的 bundle 与 profile](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md) · [选择模块的 API](AGENT-API.md#选择采集模块)
+
+```mermaid
+flowchart LR
+    Caller["用户 / Agent"] --> Plan["模块目录与录制计划"]
+    Plan --> Session["ETW 会话控制"]
+    Session --> Sources["选中的模块识别、归属和筛选"]
+    Sources --> Evidence["既有预算、封存与查询"]
+```
+
+- 模块声明稳定 ID、契约版本、配置、事件识别、归属和解码。注册项向目录、计划和回执提供同一份定义。
+- 同一 Windows ETW 适配器合并选中模块的原生标志并共用一个会话。启动、确认目标实例、时钟、停止和丢失统计由会话管理。
+- 录制生命周期管理 READY、标记及封存。存储读取证据行和来源回执，查询端消费封存。增加 ETW 事件时沿这一边界补注册项和覆盖验证。
+
+UIA 等窗口来源的生命周期和权限可由独立适配器管理。接入时沿用模块目录和录制计划，并向同一次录制返回来源、时钟、实际覆盖和失效状态。外置模块的进程协议在首个外部来源验证时确定。
