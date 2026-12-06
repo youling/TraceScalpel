@@ -26,7 +26,7 @@ $request = @{
         capture = @{
             seconds = 4
             processes = @(@{pid = $PID; creation_filetime = $current.StartTime.ToFileTimeUtc().ToString()})
-            event_kinds = @('udp')
+            modules = @(@{id = 'windows.etw.udp'})
             max_rows = 128
         }
     }
@@ -80,6 +80,11 @@ try {
     if (@($page.events).Count -ne $recorded.rows -or
         $page.coverage.etw_receipt.sha256 -ne $recorded.etw_receipt.sha256) {
         throw 'Reader query has different event count or receipt digest'
+    }
+    $native = Get-Content -LiteralPath (Join-Path $root "$captureId/etw-receipt.json") -Raw | ConvertFrom-Json
+    if ($native.capture_modules.Count -ne 1 -or $native.capture_modules[0].id -cne 'windows.etw.udp' -or
+        $native.capture_modules[0].retained_rows -ne $recorded.rows) {
+        throw 'UDP module provenance does not match the sealed rows.'
     }
     foreach ($event in $page.events) {
         if ($event.kind -ne 'udp' -or $event.process_id -ne $PID -or

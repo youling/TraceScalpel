@@ -32,6 +32,7 @@ TraceScalpel 以 API 为采集、核验和查询的主入口。后续 CLI、GUI�
 | 方法 | 参数与回执 |
 | --- | --- |
 | `camera.start_capture` | 参数与 `camera.record_target` 相同。 |
+| `camera.plan_capture` | 参数与 `camera.start_capture` 相同。校验模块、作用域、预算并返回计划和当前令牌状态。此方法只规划。 |
 | `camera.capture_status` | 参数含 `observation_id`。状态为 `starting`、`recording`、`draining`、`sealing`、`sealed` 或 `failed`。封存后返回 `capture_id`，失败时给出原因。 |
 | `camera.mark` | 参数含 `observation_id`、`marker_id` 和可选 `label`。最多 64 个标记。ID 为 1–64 字节的 ASCII 字母、数字或 `-_.:`，标签最多 128 UTF-8 字节。标记用受理时的 QPC。同一 ID 和标签重试返回原标记，持久化状态从 `pending_seal` 到 `sealed`，失败回执为 `unsealed`。 |
 | `camera.stop_capture` | 参数含 `observation_id`。首个已受理的停止固定排他截止 tick。截止后仍可轮询排空与封存状态。未收到停止请求时以原定窗口截止。 |
@@ -40,7 +41,42 @@ TraceScalpel 以 API 为采集、核验和查询的主入口。后续 CLI、GUI�
 
 录中事件和标记由有界内存保留，本切片的持久化边界是封存。窗口内的分段落盘和中断恢复后续验收。 [Windows 能力调研](OBSERVATION-RESEARCH.md)
 
-模块加载和文件打开分别使用 `module_path_prefixes`、`file_path_prefixes`。启用 `module_load` 时须指定明确的 NT 模块目录前缀。模块行保留加载进程实例、模块路径、原始 QPC 和封存定位。采集请求可选 `measure_visibility: true`，在保留候选完成范围匹配后、序列化前另取 QPC，返回 `recorder_visible_qpc`。该时差量化来源记时到采集器该处理点的间隔。 [模块锚点与独立回读](MODULE-ANCHOR.md)
+旧事件选择模式下，模块加载和文件打开分别使用 `module_path_prefixes`、`file_path_prefixes`。模块行保留加载进程实例、模块路径、原始 QPC 和封存定位。采集请求可选 `measure_visibility: true`，在保留候选完成范围匹配后、序列化前另取 QPC，返回 `recorder_visible_qpc`。该时差量化来源记时到采集器该处理点的间隔。 [模块锚点与独立回读](MODULE-ANCHOR.md)
+
+### 选择采集模块
+
+`camera.capabilities` 的 `target_recording.modules` 列出随包交付的模块 ID、契约版本、配置、适用权限和作用域。每次采集显式选择模块。下面的请求只规划 UDP 和指定目录的文件打开。相同参数可交给 `camera.start_capture` 或 `camera.record_target`。调用方可以把选择保存成自己的配置。
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "plan",
+  "method": "camera.plan_capture",
+  "params": {
+    "backend": "segments",
+    "capture": {
+      "seconds": 5,
+      "max_rows": 128,
+      "processes": [{"pid": 1234, "creation_filetime": "134200000000000000"}],
+      "modules": [
+        {"id": "windows.etw.udp"},
+        {"id": "windows.etw.file_open", "options": {"path_prefixes": ["\\??\\C:\\fixture"]}}
+      ]
+    }
+  }
+}
+```
+
+| 模块 ID | 能力 | 模块选项 |
+| --- | --- | --- |
+| `windows.etw.file_open` | 文件打开发起 | `path_prefixes` |
+| `windows.etw.module_load` | 模块加载 | `path_prefixes` |
+| `windows.etw.tcp` | TCP 元数据 | 空对象或省略 |
+| `windows.etw.udp` | UDP 元数据 | 空对象或省略 |
+
+模块模式和旧 `event_kinds` 模式任选一种。旧请求继续使用原路径字段。未知模块、重复模块、混合选择、缺失或多余的模块配置会在启动前返回参数错误。`planned` 表示配置有效，`capture_permission` 是当前进程的令牌状态。目标实例是否存活、ETW 能否打开以及是否可报告 READY 在实际启动中检查。TCP 和 UDP 共用 ETW 原生网络标志，只有选中的协议进入保留结果。
+
+原生封存回执的 `capture_modules` 记录每个已选模块的 ID、版本、规范化配置和保留行数。丢失计数沿用会话口径。回执中的旧 `selectors`、事件行类型和查询接口沿用已交付格式。
 
 ## 舰队适配边界
 
