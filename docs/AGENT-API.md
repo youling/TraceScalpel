@@ -39,6 +39,8 @@ TraceScalpel 以 API 为采集、核验和查询的主入口。后续 CLI、GUI�
 
 调用方在看到 `recording` 与 `ready_qpc` 后写起点标记，收到回执后执行动作，再写终点标记。就绪表示 ETW 消费者已打开、来源配置有效且目标实例有效，实际投递由来源回执核对。标记保存在带摘要的 ETW 回执中。普通权限读者用封存 ID 与 `marker_range: {"start":"action.start","end":"action.end"}` 查询，窗口为 `[start,end)`，也可继续使用显式 QPC 范围。标记区间和显式 QPC 区间各用一套入参。
 
+目标采集的 `StartTraceW` 返回 Win32 1450 时，在同一个启动期限内用较小的初始 ETW 缓冲预留重试一次。成功后的原生封存回执在 `session.start_attempts` 报告每次请求的缓冲区大小、最小及最大个数和 Win32 结果。启动失败时，`camera.capture_status` 的 `failure.data.native_failure.attempts` 提供同样的尝试记录。回执仍以 Windows 报告的实际池和丢失计数判断覆盖。 [Windows 实现说明](WINDOWS-MVP.md)
+
 录中事件和标记由有界内存保留，本切片的持久化边界是封存。窗口内的分段落盘和中断恢复后续验收。 [Windows 能力调研](OBSERVATION-RESEARCH.md)
 
 旧事件选择模式下，模块加载和文件打开分别使用 `module_path_prefixes`、`file_path_prefixes`。模块行保留加载进程实例、模块路径、原始 QPC 和封存定位。采集请求可选 `measure_visibility: true`，在保留候选完成范围匹配后、序列化前另取 QPC，返回 `recorder_visible_qpc`。该时差量化来源记时到采集器该处理点的间隔。 [模块锚点与独立回读](MODULE-ANCHOR.md)
