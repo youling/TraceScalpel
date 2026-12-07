@@ -54,6 +54,8 @@ function Read-Page($Parameters) {
 $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
 $client = [Net.Sockets.TcpClient]::new()
 $server = $null
+$udpSender = $null
+$udpReceiver = $null
 $worker = $null
 try {
     # This connection is already established when the capture is requested.
@@ -84,9 +86,14 @@ try {
         capture = @{
             seconds = 20
             processes = @(@{pid = $PID; creation_filetime = $filetime.ToString()})
-            event_kinds = @('tcp')
+            modules = @(@{id = 'windows.etw.tcp'})
             max_rows = 512
         }
+    }
+    $plan = Invoke-Control 'camera.plan_capture' $params
+    if ($plan.state -cne 'planned' -or $plan.capture_permission -cne 'elevated' -or
+        $plan.modules.Count -ne 1 -or $plan.modules[0].id -cne 'windows.etw.tcp') {
+        throw 'The requested module did not produce a valid elevated plan.'
     }
     $opened = Invoke-Control 'camera.start_capture' $params
     if ($opened.state -ne 'starting' -or $opened.ready_qpc -or !$opened.observation_id) {
@@ -107,6 +114,17 @@ try {
         throw 'Marker retry changed the original QPC or durability.'
     }
     foreach ($iteration in 1..4) { Exchange-OwnedBytes }
+    # The native network flag covers both protocols. The selected TCP module must
+    # still suppress this owned UDP exchange before retention.
+    $udpSender = [Net.Sockets.UdpClient]::new()
+    $udpReceiver = [Net.Sockets.UdpClient]::new([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 0))
+    $udpReceiver.Client.ReceiveTimeout = 2000
+    $bytes = [byte[]]@(1, 2, 3)
+    $null = $udpSender.Send($bytes, $bytes.Length, $udpReceiver.Client.LocalEndPoint)
+    $senderAddress = [Net.IPEndPoint]::new([Net.IPAddress]::Any, 0)
+    if ($udpReceiver.Receive([ref]$senderAddress).Length -ne $bytes.Length) {
+        throw 'The unselected UDP control did not deliver.'
+    }
     Start-Sleep -Milliseconds 100
     $end = Invoke-Control 'camera.mark' ($identity + @{marker_id = 'action.end'})
     Exchange-OwnedBytes
@@ -157,10 +175,15 @@ try {
     $controlReceipt = Get-Content -LiteralPath (Join-Path $root "$($sealed.capture_id)/etw-receipt.json") -Raw |
         ConvertFrom-Json
     if ($controlReceipt.session.cleanup -ne 'confirmed' -or
-        $controlReceipt.session.complete -ne $true) {
+        $controlReceipt.session.complete -ne $true -or
+        $controlReceipt.capture_modules.Count -ne 1 -or
+        $controlReceipt.capture_modules[0].id -cne 'windows.etw.tcp' -or
+        $controlReceipt.capture_modules[0].retained_rows -ne $whole.events.Count -or
+        ($whole.events | Where-Object kind -cne 'tcp')) {
         throw 'Expected a complete native stop, drain and closure for the control.'
     }
     Write-Host "Independent reader confirmed $($actual.Count) marked TCP send/receive events on the established connection."
+    Write-Host 'The native TCP selection retained no UDP rows after an owned UDP exchange.'
 
     $params.capture.processes[0].creation_filetime = ($filetime + 1).ToString()
     $rejected = Invoke-Control 'camera.start_capture' $params
@@ -185,6 +208,8 @@ finally {
         $worker.Dispose()
     }
     if ($server) { $server.Dispose() }
+    if ($udpSender) { $udpSender.Dispose() }
+    if ($udpReceiver) { $udpReceiver.Dispose() }
     $client.Dispose()
     $listener.Stop()
     if ((Resolve-Path -LiteralPath $root).Path -eq $root) {

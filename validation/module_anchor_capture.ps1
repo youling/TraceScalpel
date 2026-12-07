@@ -142,9 +142,11 @@ function Invoke-Case([string]$Condition) {
             capture = @{
                 seconds = 30
                 processes = $selected
-                event_kinds = @('module_load', 'file_open', 'udp')
-                module_path_prefixes = $modulePrefixes
-                file_path_prefixes = $filePrefixes
+                modules = @(
+                    @{id = 'windows.etw.module_load'; options = @{path_prefixes = $modulePrefixes}}
+                    @{id = 'windows.etw.file_open'; options = @{path_prefixes = $filePrefixes}}
+                    @{id = 'windows.etw.udp'}
+                )
                 measure_visibility = $true
                 max_rows = 4096
             }

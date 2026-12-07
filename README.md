@@ -2,6 +2,9 @@
 
 High-precision Windows tracing for AI agents.
 
+Download the versioned Windows x64 package from [GitHub Releases](https://github.com/youling/TraceScalpel/releases).
+See the [Windows release and verification guide](docs/WINDOWS-DISTRIBUTION.md) for the checksum and Agent setup.
+
 ## Windows prototype
 
 TraceScalpel is API First. Agent clients call its headless JSON-RPC interface.
@@ -58,6 +61,7 @@ for the API, local clock contract, and comparison measurements.
 - [Architecture and evidence flow](docs/ARCHITECTURE.md)
 - [Windows x64 package and recovery](docs/WINDOWS-DISTRIBUTION.md)
 - [Tracing tool and licensing research](docs/RESEARCH.md)
+- [Windows plugin research and delivery milestones](docs/PLUGIN-RECONNAISSANCE.md)
 - [Windows capture, clocks and agent protocol research](docs/WINDOWS-FRONTIER.md)
 - [Burst handling and local storage research](docs/BURST-STORAGE.md)
 - [Validation plan and synthetic checks](docs/VALIDATION.md)

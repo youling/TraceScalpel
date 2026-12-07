@@ -1,21 +1,21 @@
 //! Bounded metadata retention for explicitly selected process instances.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use windows_sys::Win32::System::Diagnostics::Etw::{
-    EVENT_HEADER_FLAG_CLASSIC_HEADER, EVENT_RECORD, EVENT_TRACE_FLAG_DISK_FILE_IO,
-    EVENT_TRACE_FLAG_FILE_IO_INIT, EVENT_TRACE_FLAG_IMAGE_LOAD, EVENT_TRACE_FLAG_NETWORK_TCPIP,
-    FileIoGuid, ImageLoadGuid, TcpIpGuid, UdpIpGuid,
-};
+use serde_json::{Value, json, value::RawValue};
+use windows_sys::Win32::System::Diagnostics::Etw::{EVENT_RECORD, EVENT_TRACE_FLAG_NETWORK_TCPIP};
 
 use super::{GroupRequest, MAX_PINNED_THREADS, ProcessRequest, Selection, alive, invalid};
-use crate::etw::{equal_guid, live_collect, observe};
+use crate::etw::{live_collect, observe};
 use crate::storage::Row;
 use crate::timebase::{self, Clock};
+
+#[path = "target_modules/mod.rs"]
+mod modules;
+use modules::{EventKind, Module, REGISTRY};
 
 const MAX_PROCESSES: usize = 64;
 const MAX_PREFIXES: usize = 8;
@@ -27,77 +27,92 @@ const MAX_METADATA_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const ROW_SCOPE: &str = "selected_target_process_instances";
 pub(crate) const LOSS_SCOPE: &str = "etw_session";
 
-#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum EventKind {
-    FileOpen,
-    ModuleLoad,
-    Tcp,
-    Udp,
-}
-
-impl EventKind {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::FileOpen => "file_open",
-            Self::ModuleLoad => "module_load",
-            Self::Tcp => "tcp",
-            Self::Udp => "udp",
-        }
-    }
-
-    fn accepts_version(self, version: u8) -> bool {
-        matches!(
-            (self, version),
-            (Self::FileOpen, 3) | (Self::ModuleLoad, 2 | 3) | (Self::Tcp | Self::Udp, 2)
-        )
-    }
-
-    fn flags(self) -> u32 {
-        match self {
-            // DISK_FILE_IO activates the classic FileIo provider. FILE_IO_INIT
-            // selects its initiation events; the completion flag stays excluded.
-            Self::FileOpen => EVENT_TRACE_FLAG_DISK_FILE_IO | EVENT_TRACE_FLAG_FILE_IO_INIT,
-            Self::ModuleLoad => EVENT_TRACE_FLAG_IMAGE_LOAD,
-            Self::Tcp | Self::Udp => EVENT_TRACE_FLAG_NETWORK_TCPIP,
-        }
-    }
-
-    fn for_event(event: &EVENT_RECORD) -> Option<Self> {
-        let header = &event.EventHeader;
-        if u32::from(header.Flags) & EVENT_HEADER_FLAG_CLASSIC_HEADER == 0 {
-            return None;
-        }
-        let provider = &header.ProviderId;
-        let opcode = header.EventDescriptor.Opcode;
-        if opcode == 64 && equal_guid(provider, &FileIoGuid) {
-            Some(Self::FileOpen)
-        } else if opcode == 10 && equal_guid(provider, &ImageLoadGuid) {
-            Some(Self::ModuleLoad)
-        } else if matches!(opcode, 10..=16 | 18 | 26..=32 | 34) && equal_guid(provider, &TcpIpGuid)
-        {
-            Some(Self::Tcp)
-        } else if matches!(opcode, 10 | 11 | 26 | 27) && equal_guid(provider, &UdpIpGuid) {
-            Some(Self::Udp)
-        } else {
-            None
-        }
-    }
-}
-
 #[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "WireRequest")]
 pub(crate) struct Request {
     seconds: u16,
     processes: Vec<ProcessRequest>,
     event_kinds: Vec<EventKind>,
     max_rows: usize,
-    #[serde(default)]
     file_path_prefixes: Vec<String>,
-    #[serde(default)]
     module_path_prefixes: Vec<String>,
+    measure_visibility: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireRequest {
+    seconds: u16,
+    processes: Vec<ProcessRequest>,
+    max_rows: usize,
+    #[serde(default, deserialize_with = "present")]
+    event_kinds: Option<Vec<EventKind>>,
+    #[serde(default, deserialize_with = "present")]
+    modules: Option<Vec<ModuleRequest>>,
+    #[serde(default, deserialize_with = "present")]
+    file_path_prefixes: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    module_path_prefixes: Option<Vec<String>>,
     #[serde(default)]
     measure_visibility: bool,
+}
+
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    input: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(input).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModuleRequest {
+    id: String,
+    #[serde(default, deserialize_with = "present")]
+    options: Option<Box<RawValue>>,
+}
+
+impl TryFrom<WireRequest> for Request {
+    type Error = &'static str;
+
+    fn try_from(wire: WireRequest) -> Result<Self, Self::Error> {
+        let has_legacy_paths =
+            wire.file_path_prefixes.is_some() || wire.module_path_prefixes.is_some();
+        let mut request = Self {
+            seconds: wire.seconds,
+            processes: wire.processes,
+            event_kinds: Vec::new(),
+            max_rows: wire.max_rows,
+            file_path_prefixes: wire.file_path_prefixes.unwrap_or_default(),
+            module_path_prefixes: wire.module_path_prefixes.unwrap_or_default(),
+            measure_visibility: wire.measure_visibility,
+        };
+        match (wire.event_kinds, wire.modules) {
+            (Some(kinds), None) => request.event_kinds = kinds,
+            (None, Some(modules)) if !has_legacy_paths => {
+                for selected in modules {
+                    let module = REGISTRY
+                        .iter()
+                        .find(|module| module.id == selected.id)
+                        .ok_or("unknown capture module")?;
+                    if request.event_kinds.contains(&module.kind) {
+                        return Err("duplicate capture module");
+                    }
+                    module.configure(&mut request, selected.options.as_deref())?;
+                    request.event_kinds.push(module.kind);
+                }
+            }
+            _ => return Err("select capture modules or use legacy event_kinds and path fields"),
+        }
+        Ok(request)
+    }
+}
+
+pub(crate) fn module_catalog() -> Vec<Value> {
+    REGISTRY.iter().map(Module::contract).collect()
+}
+
+pub(crate) fn event_kind_names() -> Vec<&'static str> {
+    REGISTRY.iter().map(|module| module.event_name).collect()
 }
 
 fn plain_components(path: &str) -> bool {
@@ -171,7 +186,7 @@ impl Request {
                 ));
             }
         }
-        if !(1..=4).contains(&self.event_kinds.len())
+        if !(1..=REGISTRY.len()).contains(&self.event_kinds.len())
             || self
                 .event_kinds
                 .iter()
@@ -217,11 +232,42 @@ impl Request {
         let required = self
             .event_kinds
             .iter()
-            .fold(0, |flags, kind| flags | kind.flags());
+            .fold(0, |flags, kind| flags | kind.module().flags);
         live_collect::ProviderFlags {
             required,
-            excluded: observe::FLAGS & !required,
+            excluded: REGISTRY
+                .iter()
+                .fold(observe::FLAGS, |flags, module| flags | module.flags)
+                & !required,
         }
+    }
+
+    fn pin_initial_threads(&self) -> bool {
+        self.event_kinds
+            .iter()
+            .any(|kind| kind.module().pin_initial_threads)
+    }
+
+    pub(crate) fn plan(&self) -> io::Result<Value> {
+        self.validate()?;
+        let permission = match crate::startup::token_elevated() {
+            Ok(true) => "elevated",
+            Ok(false) => "needs_elevation",
+            Err(_) => "unknown",
+        };
+        Ok(json!({
+            "schema_version": "tracescalpel.capture_plan.v1",
+            "state": "planned",
+            "capture_permission": permission,
+            "adapter": modules::ADAPTER,
+            "modules": self.event_kinds.iter().map(|kind| kind.module().configured(self)).collect::<Vec<_>>(),
+            "processes": self.processes,
+            "seconds": self.seconds,
+            "max_rows": self.max_rows,
+            "max_retained_metadata_bytes": MAX_METADATA_BYTES,
+            "measure_visibility": self.measure_visibility,
+            "requested_provider_flags": self.flags().required,
+        }))
     }
 }
 
@@ -244,17 +290,6 @@ struct Details<'a, T> {
     recorder_visible_qpc: Option<String>,
     #[serde(flatten)]
     metadata: T,
-}
-
-#[derive(Serialize)]
-struct FileOpen {
-    open_path: String,
-    issuing_thread_id: u32,
-}
-
-#[derive(Serialize)]
-struct ModuleLoad {
-    module_path: String,
 }
 
 #[derive(Default, Serialize)]
@@ -357,106 +392,23 @@ struct Observer {
 impl Observer {
     fn process(&mut self, event: &EVENT_RECORD) {
         self.retained.counts.received += 1;
-        let Some(kind) =
-            EventKind::for_event(event).filter(|kind| self.request.event_kinds.contains(kind))
+        let Some(module) = Module::for_event(event)
+            .filter(|module| self.request.event_kinds.contains(&module.kind))
         else {
             self.retained.counts.outside_selectors += 1;
             return;
         };
-        if !kind.accepts_version(event.EventHeader.EventDescriptor.Version) {
+        if !module
+            .versions
+            .contains(&event.EventHeader.EventDescriptor.Version)
+        {
             self.retained.counts.decoder_gap += 1;
-            if kind == EventKind::ModuleLoad {
+            if module.kind == EventKind::ModuleLoad {
                 self.retained.counts.module_decoder_gap += 1;
             }
             return;
         }
-        match kind {
-            EventKind::FileOpen => self.file_open(event),
-            EventKind::ModuleLoad => self.module_load(event),
-            EventKind::Tcp | EventKind::Udp => self.network(event, kind),
-        }
-    }
-
-    fn file_open(&mut self, event: &EVENT_RECORD) {
-        let Some(tid) = observe::file_open_tid(event) else {
-            self.retained.counts.unknown_owner += 1;
-            return;
-        };
-        let Some(thread) = self.selection.threads.get(&tid) else {
-            self.retained.counts.unmatched_initial_thread += 1;
-            return;
-        };
-        let Some(open_path) = observe::file_open_path(event) else {
-            self.retained.counts.decoder_gap += 1;
-            return;
-        };
-        if !self
-            .request
-            .file_path_prefixes
-            .iter()
-            .any(|prefix| matches_path(&open_path, prefix))
-        {
-            self.retained.counts.file_path_filtered += 1;
-            return;
-        }
-        self.retained.add(
-            event,
-            EventKind::FileOpen,
-            &self.request.processes[self.selection.by_pid[&thread.pid]],
-            FileOpen {
-                open_path,
-                issuing_thread_id: tid,
-            },
-        );
-    }
-
-    fn module_load(&mut self, event: &EVENT_RECORD) {
-        let Some(pid) = observe::image_load_pid(event) else {
-            self.retained.counts.unknown_owner += 1;
-            self.retained.counts.module_decoder_gap += 1;
-            return;
-        };
-        let Some(&index) = self.selection.by_pid.get(&pid) else {
-            self.retained.counts.unselected += 1;
-            return;
-        };
-        let Some(module_path) = observe::image_load_path(event) else {
-            self.retained.counts.decoder_gap += 1;
-            self.retained.counts.module_decoder_gap += 1;
-            return;
-        };
-        if !self
-            .request
-            .module_path_prefixes
-            .iter()
-            .any(|prefix| matches_path(&module_path, prefix))
-        {
-            self.retained.counts.module_path_filtered += 1;
-            return;
-        }
-        self.retained.add(
-            event,
-            EventKind::ModuleLoad,
-            &self.request.processes[index],
-            ModuleLoad { module_path },
-        );
-    }
-
-    fn network(&mut self, event: &EVENT_RECORD, kind: EventKind) {
-        let Some(pid) = observe::network_pid(event) else {
-            self.retained.counts.unknown_owner += 1;
-            return;
-        };
-        let Some(&index) = self.selection.by_pid.get(&pid) else {
-            self.retained.counts.unselected += 1;
-            return;
-        };
-        let Some(metadata) = observe::network_metadata(event) else {
-            self.retained.counts.decoder_gap += 1;
-            return;
-        };
-        self.retained
-            .add(event, kind, &self.request.processes[index], metadata);
+        (module.observe)(self, event, module.kind);
     }
 
     fn finish(mut self, session: live_collect::SessionReport, utc_anchors: Vec<Clock>) -> Capture {
@@ -472,18 +424,16 @@ impl Observer {
         let counts = self.retained.counts;
         let file_selected = self.request.event_kinds.contains(&EventKind::FileOpen);
         let network_selected = self.request.flags().required & EVENT_TRACE_FLAG_NETWORK_TCPIP != 0;
+        let mut retained_per_kind = HashMap::new();
+        for row in &self.retained.rows {
+            *retained_per_kind.entry(row.kind.as_str()).or_insert(0) += 1;
+        }
         let unobserved_event_kinds: Vec<_> = self
             .request
             .event_kinds
             .iter()
             .copied()
-            .filter(|kind| {
-                !self
-                    .retained
-                    .rows
-                    .iter()
-                    .any(|row| row.kind == kind.as_str())
-            })
+            .filter(|kind| !retained_per_kind.contains_key(kind.as_str()))
             .collect();
         let mut partial_reasons = Vec::new();
         if !session.complete {
@@ -528,16 +478,28 @@ impl Observer {
         if !all_running {
             partial_reasons.push("process_ended_or_unavailable_at_readback");
         }
-        if file_selected && !all_initial_threads_pinned {
+        if self.request.pin_initial_threads() && !all_initial_threads_pinned {
             partial_reasons.push("initial_threads_incomplete");
         }
         let coverage_complete = partial_reasons.is_empty();
         let coverage_qpc = (session.window.start, session.window.end);
         let frequency_hz = session.window.frequency.to_string();
+        let capture_modules: Vec<_> = self
+            .request
+            .event_kinds
+            .iter()
+            .map(|kind| {
+                let mut report = kind.module().configured(&self.request);
+                report["retained_rows"] =
+                    json!(retained_per_kind.get(kind.as_str()).copied().unwrap_or(0));
+                report
+            })
+            .collect();
         let receipt = json!({
             "schema_version": "trace_scalpel.target_etw_metadata.v1",
             "session": session,
             "selectors": self.request,
+            "capture_modules": capture_modules,
             "process_status": process_status,
             "coverage_complete": coverage_complete,
             "partial_reasons": partial_reasons,
@@ -553,8 +515,8 @@ impl Observer {
             },
             "row_scope": ROW_SCOPE,
             "loss_scope": LOSS_SCOPE,
-            "file_scope": file_selected.then_some("classic FileIo Create v3 initiation, attributed to pinned initial threads and filtered by literal NT OpenPath directory prefix"),
-            "module_scope": self.request.event_kinds.contains(&EventKind::ModuleLoad).then_some("classic Image_Load v2/v3 opcode 10 only, payload PID and literal NT FileName directory prefix; excludes unload and rundown"),
+            "file_scope": file_selected.then_some(EventKind::FileOpen.module().scope),
+            "module_scope": self.request.event_kinds.contains(&EventKind::ModuleLoad).then_some(EventKind::ModuleLoad.module().scope),
             "visibility_scope": self.request.measure_visibility.then_some("QueryPerformanceCounter sampled in callback after scope matching and before serialization; event-to-callback delay includes buffering and decoding, not action-to-event latency"),
             "network_scope": network_selected.then_some("selected classic TCP/IP and UDP/IP v2 events attributed by payload PID"),
             "sequence_order": "retained_callback_order",
@@ -613,7 +575,7 @@ fn capture_inner(
         })
         .collect();
     let flags = request.flags();
-    let selection = Selection::pin(groups, flags.required & EVENT_TRACE_FLAG_FILE_IO_INIT != 0)?;
+    let selection = Selection::pin(groups, request.pin_initial_threads())?;
     let duration = Duration::from_secs(u64::from(request.seconds));
     let selection = std::sync::Arc::new(selection);
     let ready_selection = std::sync::Arc::clone(&selection);
@@ -648,7 +610,9 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use windows_sys::Win32::System::Diagnostics::Etw::{
-        EVENT_HEADER_FLAG_64_BIT_HEADER, EVENT_TRACE_FLAG_FILE_IO,
+        EVENT_HEADER_FLAG_64_BIT_HEADER, EVENT_HEADER_FLAG_CLASSIC_HEADER,
+        EVENT_TRACE_FLAG_DISK_FILE_IO, EVENT_TRACE_FLAG_FILE_IO, EVENT_TRACE_FLAG_FILE_IO_INIT,
+        EVENT_TRACE_FLAG_IMAGE_LOAD, ImageLoadGuid, TcpIpGuid, UdpIpGuid,
     };
 
     const PREFIX: &str = r"\Device\HarddiskVolume12\fixture";
@@ -679,13 +643,14 @@ mod tests {
         event.EventHeader.ProviderId = ImageLoadGuid;
         for opcode in [2, 3, 4] {
             event.EventHeader.EventDescriptor.Opcode = opcode;
-            assert!(EventKind::for_event(&event).is_none());
+            assert!(Module::for_event(&event).is_none());
         }
         event.EventHeader.EventDescriptor.Opcode = 10;
-        assert!(EventKind::for_event(&event) == Some(EventKind::ModuleLoad));
-        assert!(EventKind::ModuleLoad.accepts_version(2));
-        assert!(EventKind::ModuleLoad.accepts_version(3));
-        assert!(!EventKind::ModuleLoad.accepts_version(4));
+        let module = Module::for_event(&event).unwrap();
+        assert!(module.kind == EventKind::ModuleLoad);
+        assert!(module.versions.contains(&2));
+        assert!(module.versions.contains(&3));
+        assert!(!module.versions.contains(&4));
         assert!(matches_path(
             r"\??\D:\scratch\fixture.dll",
             r"\??\D:\scratch"
@@ -705,18 +670,14 @@ mod tests {
             &event,
             EventKind::ModuleLoad,
             &process,
-            ModuleLoad {
-                module_path: format!("{PREFIX}\\fixture.dll"),
-            },
+            json!({"module_path": format!("{PREFIX}\\fixture.dll")}),
         );
         retained.measure_visibility = true;
         retained.add(
             &event,
             EventKind::ModuleLoad,
             &process,
-            ModuleLoad {
-                module_path: format!("{PREFIX}\\fixture.dll"),
-            },
+            json!({"module_path": format!("{PREFIX}\\fixture.dll")}),
         );
         let first: Value = serde_json::from_slice(&retained.rows[0].data).unwrap();
         let second: Value = serde_json::from_slice(&retained.rows[1].data).unwrap();
@@ -894,10 +855,7 @@ mod tests {
                 &event,
                 EventKind::FileOpen,
                 &process,
-                FileOpen {
-                    open_path: path.into(),
-                    issuing_thread_id: 12,
-                },
+                json!({"open_path": path, "issuing_thread_id": 12}),
             );
         };
         add_path(&mut retained, &"x".repeat(MAX_ROW_METADATA_BYTES));
