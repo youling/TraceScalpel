@@ -10,7 +10,7 @@
 
 ## 修复发行流程
 
-每次影响交付包的修复都随新版本发布。维护者在修复 PR 更新 `Cargo.toml` 和 `Cargo.lock` 的软件版本，常规兼容修复递增补丁位。修复交付包含 GitHub Release 和可下载的制品。
+每次影响交付包的变更都随新版本发布。版本统一写作 `X.Y.Z`，Git 标签写作 `vX.Y.Z`。修 bug 递增 `Z`，例如 `0.1.0 → 0.1.1`。小迭代递增 `Y` 并将 `Z` 归零，例如 `0.1.1 → 0.2.0`。大版本递增 `X`，并将 `Y` 和 `Z` 归零。维护者在 PR 更新 `Cargo.toml` 和 `Cargo.lock`。交付包含 GitHub Release 和可下载的制品。 [语义化版本](https://semver.org/lang/zh-CN/)
 
 1. 审查并合入修复后，以对应 `main` 提交的 Windows CI push 为准。核对 `test` 和 `portable` 均通过，并从该次运行取得 `TraceScalpel-windows-x64` 的 ZIP 和 `.zip.sha256`。
 2. 核对 ZIP SHA-256、包内清单和 `package.json`，确认版本、完整源码提交与 Windows x64 目标一致。推送指向同一提交的 `v<版本>` 标签，使用 `gh release create --draft --verify-tag` 建立发行草稿，附上这两个 CI 资产。
