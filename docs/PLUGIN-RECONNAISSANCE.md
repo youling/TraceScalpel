@@ -4,6 +4,8 @@
 
 ## 当前代码和变更范围
 
+2026-12-20 补充了[Windows 事件日志的源码对照与故障实验](EVENT-LOG-RECONNAISSANCE.md)。v0.2.0 已支持按需回查。短时订阅、跨次恢复和联合封存仍是独立候选，原里程碑的验收条件保持不变。
+
 | 领域 | 主线证据 | 本轮裁决 |
 | --- | --- | --- |
 | 探测、归属与热路径过滤 | #25 已提供 `file_open`、`module_load`、TCP、UDP。`target_modules` 同时持有 ETW provider、opcode、标志及解码回调。四个模块共用一次系统 logger。 | **保留**内置实现和稳定 ID。把通用模块描述与这套 ETW 特有的分派分开，待第一个其他来源证明需要的字段。 [#25](https://github.com/youling/TraceScalpel/pull/25) · [注册表](https://github.com/youling/TraceScalpel/blob/9191adbda950c756cb44b040a1bf2ebf05e69318/src/etw/live_survey/target_modules/mod.rs) |
