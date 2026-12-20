@@ -1,4 +1,5 @@
 mod etw;
+mod event_log;
 mod evidence;
 mod fixture;
 mod observation;
@@ -220,13 +221,15 @@ fn handle(
                     "camera.capabilities", "camera.run_fixture", "camera.record_fixture",
                     "camera.verify_capture", "camera.query_events", "camera.inspect_storage",
                     "camera.survey_idle", "camera.record_target", "camera.start_capture", "camera.plan_capture",
-                    "camera.capture_status", "camera.mark", "camera.stop_capture"
+                    "camera.capture_status", "camera.mark", "camera.stop_capture",
+                    "camera.probe_event_log", "camera.query_event_log"
                 ][..] },
                 "storage_backends": if survey_only { &[][..] } else { &["sqlite", "segments", "redb"][..] },
                 "fixture_sources": if survey_only { &[][..] } else { &["fixture_self_report", "etw_owned"][..] },
                 "evidence_root_env": (!survey_only).then_some("TRACESCALPEL_EVIDENCE_DIR"),
                 "transport": "JSON-RPC 2.0 over stdio, one request per line",
                 "max_request_bytes": MAX_LINE_BYTES,
+                "event_log": (!survey_only).then(event_log::catalog),
                 "system_survey": {"aggregate_only": true, "requires_elevation": true, "maximum_seconds": 120,
                     "file_activity_profiles": ["full", "initiation"], "default_file_activity": "full"},
                 "target_recording": (!survey_only).then(|| json!({
@@ -289,6 +292,8 @@ fn handle(
         ("camera.inspect_storage", false) => error(id, -32602, "Invalid params"),
         (
             "camera.survey_idle"
+            | "camera.probe_event_log"
+            | "camera.query_event_log"
             | "camera.record_target"
             | "camera.start_capture"
             | "camera.mark"
@@ -296,6 +301,15 @@ fn handle(
             _,
         ) if !respond => return None,
         ("camera.survey_idle", _) => survey_response(id, object.get("params")),
+        ("camera.probe_event_log" | "camera.query_event_log", _) if observations.is_active() => {
+            error(id, -32011, "Use a separate connection while recording")
+        }
+        ("camera.probe_event_log", _) => {
+            evidence_response(id, object.get("params"), event_log::probe)
+        }
+        ("camera.query_event_log", _) => {
+            evidence_response(id, object.get("params"), event_log::query)
+        }
         ("camera.record_target", _) => target_record_response(id, object.get("params")),
         ("camera.plan_capture", _) => evidence_response(
             id,

@@ -111,6 +111,9 @@ jobs:
           cargo build --locked --bins
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./validation/target_recording.ps1
+      - name: Compare live Security headers with the Windows EventLogReader
+        timeout-minutes: 2
+        run: ./validation/event_log.ps1
       - name: Verify the observation API on an established TCP connection
         timeout-minutes: 3
         run: ./validation/observation_session.ps1
@@ -143,6 +146,7 @@ jobs:
           $result = ./release/windows-package.ps1 -ArtifactDirectory (Join-Path $env:RUNNER_TEMP 'tracescalpel-dist') |
             ConvertFrom-Json
           if ($result.source_commit -ne (git rev-parse HEAD)) { throw 'Package source identity mismatch' }
+          ./validation/event_log.ps1 -BinaryDirectory $result.extracted
           ./validation/target_recording.ps1 -BinaryDirectory $result.extracted
           ./validation/observation_session.ps1 -BinaryDirectory $result.extracted
           Write-Host "Package commit $($result.source_commit), ZIP SHA-256 $($result.sha256)"

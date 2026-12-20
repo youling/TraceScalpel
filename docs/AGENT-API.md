@@ -13,6 +13,7 @@ TraceScalpel 以 API 为采集、核验和查询的主入口。后续 CLI、GUI�
 | 操作 | 当前方法 |
 | --- | --- |
 | 发现与自检 | `camera.capabilities`、`camera.run_fixture`、`camera.inspect_storage` |
+| 回查本机安全审计或 Defender | `camera.probe_event_log` 试读单个通道，`camera.query_event_log` 按 UTC 窗口查看事件头。[权限、事件清单和复查方法](WINDOWS-EVENT-LOG.md) |
 | 仅统计 Windows 活动 | `camera.survey_idle`，使用获授权的 Windows 管理员启动 `tracescalpel-capture.exe --survey` |
 | 自有负载封存与读取 | `camera.record_fixture`、`camera.verify_capture`、`camera.query_events` |
 | 目标实例短窗录制 | `camera.record_target`，使用管理员入口 `tracescalpel-capture.exe`，然后由普通入口按封存 ID 核验和查询 |
@@ -24,6 +25,17 @@ TraceScalpel 以 API 为采集、核验和查询的主入口。后续 CLI、GUI�
 短窗录制需要显式指定事件类和进程实例。实例键由 PID 与进程创建 FILETIME 组成。请求成功返回封存清单和 `capture_id`。读取前核验封存摘要，并按查询结果的覆盖与 ETW 回执解释观测。 [Windows 目标录制示例](WINDOWS-MVP.md#目标实例短窗录制)
 
 入口使用逐行 UTF‑8 JSON-RPC 2.0。单个请求在换行前最多 65,536 字节。标准输出承载响应，诊断走标准错误。客户端按请求 ID 读取结果，分别判断 RPC 错误、结果版本和实际的覆盖及清理状态。请求 ID 用于配对，多次提交同一 ID 仍可产生多次调用。统计和录制请求均须带请求 ID。遇到连接中断或超时，调用者将结果标为未知，先核对原调用的运行回执再决定重试。 [JSON-RPC 2.0](https://www.jsonrpc.org/specification) · [Windows 参数与结果](WINDOWS-MVP.md)
+
+## 安全事件回查
+
+在独立的 `tracescalpel.exe` 连接上读取 `camera.capabilities.result.event_log` 声明的来源与预算。先核对 `result.state` 为 `readable`，再提交查询并检查 `result.coverage.state`。两个请求都需要 `id`。直接使用当前令牌，查询不要求证据目录。选择 Defender 时用 `windows.eventlog.defender` 和对应事件编号。
+
+```jsonl
+{"jsonrpc":"2.0","id":1,"method":"camera.probe_event_log","params":{"source":"windows.eventlog.security"}}
+{"jsonrpc":"2.0","id":2,"method":"camera.query_event_log","params":{"source":"windows.eventlog.security","event_ids":[4688,4689],"window":{"last_seconds":600},"limit":32}}
+```
+
+协议 `trace_scalpel.event_log.v1` 只返回本机已保留的元数据。时间为 UTC，不能直接用 QPC 查询。若需复查相同范围，用响应的 `window_unix_ms` 作为后续请求的 `window.unix_ms`。权限拒绝、截断、失败和零命中分别处理。查询不生成封存 ID。
 
 ## 有标记的观察会话
 

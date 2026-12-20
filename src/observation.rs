@@ -254,14 +254,18 @@ pub(crate) struct Observations {
 }
 
 impl Observations {
+    pub(crate) fn is_active(&self) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|worker| !worker.thread.is_finished())
+    }
+
     pub(crate) fn start(&mut self, request: TargetRecordRequest) -> io::Result<Value> {
         request.capture.validate()?;
         if !startup::token_elevated()? {
             return Ok(json!({"state": "needs_elevation"}));
         }
-        if let Some(worker) = self.current.as_ref()
-            && !worker.thread.is_finished()
-        {
+        if self.is_active() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "another observation owns this connection",
