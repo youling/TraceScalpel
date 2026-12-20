@@ -11,6 +11,11 @@ TraceScalpel is API First. Agent clients call its headless JSON-RPC interface.
 The [Agent API contract](docs/AGENT-API.md) covers discovery, compatible artifacts
 and invocation on a managed node.
 
+For [Windows Security auditing and Defender history](docs/WINDOWS-EVENT-LOG.md),
+use `camera.probe_event_log` and `camera.query_event_log` with `tracescalpel.exe`.
+Choose one local source, event IDs, a UTC window and a row limit. This optional
+read returns event headers without starting ETW or changing audit settings.
+
 Its current fixture measures five
 operations it performs itself: SHA-256 hashing of the executable file, an
 application marker, an anonymous pipe exchange, a localhost TCP exchange, and a

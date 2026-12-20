@@ -39,7 +39,7 @@ try {
     foreach ($file in @('LICENSE', 'Cargo.lock', 'rust-toolchain.toml')) {
         Copy-Item -LiteralPath $file -Destination $stage
     }
-    foreach ($file in @('AGENT-API.md', 'WINDOWS-MVP.md', 'WINDOWS-DISTRIBUTION.md', 'MODULE-ANCHOR.md', 'OBSERVATION-RESEARCH.md', 'ACTION-HANDOFF.md')) {
+    foreach ($file in @('AGENT-API.md', 'WINDOWS-MVP.md', 'WINDOWS-DISTRIBUTION.md', 'MODULE-ANCHOR.md', 'OBSERVATION-RESEARCH.md', 'ACTION-HANDOFF.md', 'WINDOWS-EVENT-LOG.md')) {
         Copy-Item -LiteralPath (Join-Path 'docs' $file) -Destination $documents
     }
     $validation = [IO.Directory]::CreateDirectory((Join-Path $stage 'validation')).FullName
