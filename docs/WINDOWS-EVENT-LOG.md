@@ -38,10 +38,10 @@ if ($check.state -eq 'readable') {
 {"jsonrpc":"2.0","id":"scan","method":"camera.query_event_log","params":{"source":"windows.eventlog.defender","event_ids":[1000,1001,1002],"window":{"last_seconds":86400},"limit":16}}
 ```
 
-- `full` 模式支持两种方法。`--survey` 保持原有的纯统计接口。与正在录制的观察会话共用连接会返回 `-32011`，请单开查询进程。无需证据目录、驱动、系统 ETW 槽位或网络访问。
+- `full` 模式支持试读、单查和多次回查。`--survey` 保持原有的纯统计接口。与正在录制的观察会话共用连接会返回 `-32011`，请单开查询进程。无需证据目录、驱动、系统 ETW 槽位或网络访问。
 - 选非空、无重复的编号子集，`limit` 为 1–256。`window` 二选一，`{"last_seconds":600}` 为过去 1–86400 秒的相对形式，`{"unix_ms":{"start":1700000000000,"end":1700000600000}}` 为半开 UTC 毫秒区间，左闭右开，最长 24 小时，支持 1970–9999 年。后者也可查询仍在保留期内的更早窗口。禁止任意 XPath、通道、服务器、文件路径或额外字段。无效参数返回 `-32602`。
 - 响应含版本、来源、通道、提供者、令牌提升状态和调用耗时。试读仅取得最多一个句柄，不渲染其内容。`result.state=readable` 表示当次可枚举，实际查询仍要检查 `result.coverage.state`。
-- 查询回显 `window_unix_ms`、`event_ids` 和 `limit`。`coverage.events` 按通道逆序，含 `event_id`、十进制字符串 `record_id` 与 `filetime_100ns_utc`。后两项用字符串保留整数精度。时间原点为 UTC 1601-01-01，换算 Unix 毫秒用整数计算 `(ticks - 116444736000000000) / 10000`。不请求正文、账户、命令行、路径、地址或原始 XML。
+- 单次查询回显 `window_unix_ms`、`event_ids` 和 `limit`。`coverage.events` 按通道逆序，含 `event_id`、十进制字符串 `record_id` 与 `filetime_100ns_utc`。后两项用字符串保留整数精度。时间原点为 UTC 1601-01-01，换算 Unix 毫秒用整数计算 `(ticks - 116444736000000000) / 10000`。不请求正文、账户、命令行、路径、地址或原始 XML。
 - `returned_counts` 仅统计返回行。`query_exhausted=true` 表示本次枚举读到末尾。源端审计配置、历史轮转、清空、迟到和跨线程顺序均有不确定性，`source_completeness` 恒为 `unknown`。日志服务可继续写入，同一窗口再次读取可能有差异。定位时同时核对来源、机器、记录编号、事件编号及时间。回查不会生成可离线验证的封存。
 
 | 查询状态 | 如何处理 |
@@ -50,6 +50,27 @@ if ($check.state -eq 'readable') {
 | `truncated` | 已发现限额之外的记录。按时间或事件类拆分。若同一毫秒同一事件类仍超限，当前没有完整分页保障。 |
 | `partial` | 保留已验证的前缀。检查 `failure.kind`、`stage`、`win32`，不能当作完整窗口。 |
 | `access_denied` / `channel_missing` / `timed_out` / `stale` / `unavailable` | 未取得可用行，计数为 `null`。检查权限、通道存在性、超时或结果失效原因。必要时缩窗重查，避免盲重试。 |
+
+## 固定窗口多次回查
+
+刚做完一个动作时，调用一次 `camera.recheck_event_log`，比较同一窗口的四次读取。已经稳定的历史窗口通常用单查即可。以下例子只看创建进程的审计事件，须先确认通道可读。
+
+```jsonl
+{"jsonrpc":"2.0","id":3,"method":"camera.recheck_event_log","params":{"source":"windows.eventlog.security","event_ids":[4688],"window":{"last_seconds":60},"limit":32}}
+```
+
+- 自 v0.3.0 起，`camera.capabilities.result.event_log.recheck` 提供预算。复用单查参数，相对窗口在开始前只换算一次，绝对窗口的右端不得晚于当前时间。四轮都使用响应的 `window_unix_ms`。窗口右端以后的事件不会因等待而进入结果。
+- `schedule.offsets_ms` 为相对同一起点的 0、250、1000、3000 ms。实际开始、结束见 `coverage.passes[].started_us`、`finished_us`，单位为微秒。上一轮慢时，下一轮可能推迟。每轮枚举预算 3 秒，整次含等待共用 6 秒协作式预算。同步系统调用可能更久，这段时间同一连接无法响应其他请求。
+- 每轮逆序最多取 `limit` 条，合并最多 `4 × limit` 条，上限 1024。响应 `trace_scalpel.event_log_recheck.v1` 在单次请求的固定来源内，按事件编号、记录编号和 UTC FILETIME 三者去重，按三者数值排序。每条 `seen_in` 是从 0 开始的轮号列表，如 `[1,3]` 表示第二和第四轮看到。此定位只在当前请求内使用。
+- `coverage.unique` 为并集大小，`additional_after_first` 为首轮后首次看到的数量，有数据可比较的轮次不足两轮时为 `null`。各轮 `rows` 为原始返回行数，`unique` 为本轮去重数，`new` 和 `repeated` 与全部先前轮次比较。`missing_from_previous` 只对比上一轮，首轮、出现截断后或当前轮未读完时为 `null`。
+- 截断后仍继续比较，`any_truncated` 保留记录。发生错误则停止，保留可用前缀，已取得部分结果时总状态为 `partial`。未取得可用结果时，计数为 `null` 且返回错误原因。只有四轮都读完，`all_queries_exhausted` 才为真。
+- 新增和消失都是观察差异。截断、轮转、背景事件和记录可见性都可能影响结果。首见轮结束只能给出观察上界。不能据此认定漏采、测出精确写入延迟或认定某个进程产生了记录。
+
+### 怎样验证差异
+
+`validation/event_log.ps1` 先用 .NET 独立枚举已稳定的窗口，再核对每轮前缀、截断和时间边界。`validation/event_log_visibility.ps1` 在同一预热连接上分别关闭查询、单查、多次回查。每组单独启动一个自有进程，记录动作耗时、结束到返回的耗时、Agent 的进程 CPU 时间、进程累计峰值工作集、句柄变化和响应字节数。每组一次，只作冒烟验证，无法据此估算长期性能。
+
+对照程序在测量后通过 [EventLogReader](https://learn.microsoft.com/en-us/dotnet/api/system.diagnostics.eventing.reader.eventlogreader) 单独查询动作窗口及紧随的一秒，按 [4688](https://learn.microsoft.com/en-us/windows/security/threat-protection/auditing/event-4688) 的 `NewProcessId` 在本地比对自有子进程。只输出汇总。匹配缺失、重复或对照截断时不判成功。Defender 只测读取路径，不触发扫描。详见 [#33](https://github.com/youling/TraceScalpel/issues/33)。
 
 ## 架构调研与取舍
 

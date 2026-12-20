@@ -13,7 +13,7 @@ TraceScalpel 以 API 为采集、核验和查询的主入口。后续 CLI、GUI�
 | 操作 | 当前方法 |
 | --- | --- |
 | 发现与自检 | `camera.capabilities`、`camera.run_fixture`、`camera.inspect_storage` |
-| 回查本机安全审计或 Defender | `camera.probe_event_log` 试读单个通道，`camera.query_event_log` 按 UTC 窗口查看事件头。[权限、事件清单和复查方法](WINDOWS-EVENT-LOG.md) |
+| 回查本机安全审计或 Defender | `camera.probe_event_log` 试读单个通道，`camera.query_event_log` 按 UTC 窗口查看事件头，`camera.recheck_event_log` 比较四轮结果。[权限、事件清单和复查方法](WINDOWS-EVENT-LOG.md) |
 | 仅统计 Windows 活动 | `camera.survey_idle`，使用获授权的 Windows 管理员启动 `tracescalpel-capture.exe --survey` |
 | 自有负载封存与读取 | `camera.record_fixture`、`camera.verify_capture`、`camera.query_events` |
 | 目标实例短窗录制 | `camera.record_target`，使用管理员入口 `tracescalpel-capture.exe`，然后由普通入口按封存 ID 核验和查询 |
@@ -28,7 +28,7 @@ TraceScalpel 以 API 为采集、核验和查询的主入口。后续 CLI、GUI�
 
 ## 安全事件回查
 
-在独立的 `tracescalpel.exe` 连接上读取 `camera.capabilities.result.event_log` 声明的来源与预算。先核对 `result.state` 为 `readable`，再提交查询并检查 `result.coverage.state`。两个请求都需要 `id`。直接使用当前令牌，查询不要求证据目录。选择 Defender 时用 `windows.eventlog.defender` 和对应事件编号。
+在独立的 `tracescalpel.exe` 连接上读取 `camera.capabilities.result.event_log` 声明的来源与预算。先核对 `result.state` 为 `readable`，再提交查询并检查 `result.coverage.state`。所有日志请求都需要 `id`。直接使用当前令牌，查询不要求证据目录。选择 Defender 时用 `windows.eventlog.defender` 和对应事件编号。
 
 ```jsonl
 {"jsonrpc":"2.0","id":1,"method":"camera.probe_event_log","params":{"source":"windows.eventlog.security"}}
@@ -36,6 +36,8 @@ TraceScalpel 以 API 为采集、核验和查询的主入口。后续 CLI、GUI�
 ```
 
 协议 `trace_scalpel.event_log.v1` 只返回本机已保留的元数据。时间为 UTC，不能直接用 QPC 查询。若需复查相同范围，用响应的 `window_unix_ms` 作为后续请求的 `window.unix_ms`。权限拒绝、截断、失败和零命中分别处理。查询不生成封存 ID。
+
+操作刚结束时，可以直接选用 `camera.recheck_event_log`。参数和单次查询相同，绝对窗口须已结束。请求固定一次窗口，按 0、250、1000、3000 ms 回查四轮。每轮使用给定的 `limit`，每个去重事件用 `seen_in` 列出轮号。预留独立连接和等待时间，按 [状态与预算](WINDOWS-EVENT-LOG.md#固定窗口多次回查) 判读。
 
 ## 有标记的观察会话
 
