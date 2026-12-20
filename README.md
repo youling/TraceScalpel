@@ -15,6 +15,8 @@ For [Windows Security auditing and Defender history](docs/WINDOWS-EVENT-LOG.md),
 use `camera.probe_event_log` and `camera.query_event_log` with `tracescalpel.exe`.
 Choose one local source, event IDs, a UTC window and a row limit. This optional
 read returns event headers without starting ETW or changing audit settings.
+For a just-finished action, `camera.recheck_event_log` compares four reads of
+one fixed window and shows when each distinct header was observed.
 
 Its current fixture measures five
 operations it performs itself: SHA-256 hashing of the executable file, an

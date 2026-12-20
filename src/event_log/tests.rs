@@ -8,6 +8,15 @@ fn rpc(method: &str, params: Value) -> Value {
     handle(line.as_bytes(), false, &mut Observations::default()).unwrap()
 }
 
+fn summarize(
+    window: WindowMs,
+    ids: &[u16],
+    rows: Vec<Header>,
+    outcome: Result<bool, Failure>,
+) -> Value {
+    Batch::checked(window, ids, rows, outcome).coverage(ids)
+}
+
 fn header(ticks: u64) -> Header {
     Header {
         id: 4688,
@@ -28,7 +37,7 @@ fn catalogue_and_notifications_do_not_open_logs() {
         catalogue["modules"][1]["source"],
         "windows.eventlog.defender"
     );
-    for name in ["probe_method", "query_method"] {
+    for name in ["probe_method", "query_method", "recheck_method"] {
         let method = &catalogue[name];
         assert!(
             reply["result"]["methods"]
@@ -75,7 +84,12 @@ fn reject_unbounded_or_untrusted_requests_before_io() {
         let mut input = valid.clone();
         input[key] = value;
         assert_eq!(
-            rpc("camera.query_event_log", input)["error"]["code"],
+            rpc("camera.query_event_log", input.clone())["error"]["code"],
+            -32602,
+            "{key}"
+        );
+        assert_eq!(
+            rpc("camera.recheck_event_log", input)["error"]["code"],
             -32602,
             "{key}"
         );
@@ -149,4 +163,21 @@ fn failed_query_never_claims_zero_or_full_coverage() {
         assert_eq!(result["query_exhausted"], false);
         assert_eq!(result["returned_counts"]["4688"], 1);
     }
+}
+
+#[test]
+fn recheck_accepts_neither_future_windows_nor_custom_schedules() {
+    let base = json!({"source":"windows.eventlog.security","event_ids":[4688],
+                      "window":{"unix_ms":{"start": MAX_MS-1, "end": MAX_MS}},"limit":1});
+    assert_eq!(
+        rpc("camera.recheck_event_log", base.clone())["error"]["code"],
+        -32602
+    );
+    let mut request = base;
+    request["window"] = json!({"last_seconds":60});
+    request["offsets_ms"] = json!([0, 1_000_000]);
+    assert_eq!(
+        rpc("camera.recheck_event_log", request)["error"]["code"],
+        -32602
+    );
 }

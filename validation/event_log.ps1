@@ -71,6 +71,40 @@ try {
     }
 } finally { $reader.Dispose() }
 
+# Recheck a settled absolute range. Each pass must match the independently checked prefix.
+$again = Invoke-LogRpc 'camera.recheck_event_log' $params
+$union = $again.coverage
+if ($again.schema_version -cne 'trace_scalpel.event_log_recheck.v1' -or
+    $again.window_unix_ms.start -ne $range.start -or $again.window_unix_ms.end -ne $range.end -or
+    $union.passes.Count -ne 4 -or $union.state -ne $coverage.state -or
+    $union.any_truncated -ne ($coverage.state -eq 'truncated') -or
+    $union.all_queries_exhausted -ne $coverage.query_exhausted -or
+    $union.unique -ne $coverage.events.Count -or $union.events.Count -ne $union.unique -or
+    $union.additional_after_first -ne 0 -or $union.source_completeness -ne 'unknown') {
+    throw 'Recheck did not reproduce the settled result'
+}
+foreach ($row in $coverage.events) {
+    $found = @($union.events | Where-Object {
+        $_.record_id -ceq $row.record_id -and $_.event_id -eq $row.event_id -and
+        $_.filetime_100ns_utc -ceq $row.filetime_100ns_utc
+    })
+    if ($found.Count -ne 1 -or ($found[0].seen_in -join ',') -cne '0,1,2,3') {
+        throw 'Recheck changed a settled header'
+    }
+}
+$previousEnd = 0
+foreach ($pass in $union.passes) {
+    $offset = @(0,250,1000,3000)[$pass.index]
+    if ($pass.scheduled_ms -ne $offset -or $pass.started_us -lt ($offset * 1000) -or
+        $pass.started_us -lt $previousEnd -or $pass.finished_us -lt $pass.started_us -or
+        $pass.state -ne $coverage.state -or $pass.unique -ne $union.unique -or
+        ($pass.index -gt 0 -and $pass.repeated -ne $union.unique)) {
+        throw 'Invalid recheck schedule or duplicate accounting'
+    }
+    $previousEnd = $pass.finished_us
+}
+Write-Host "Verified four settled $Source reads, unique=$($union.unique), state=$($union.state)."
+
 # Replay the newest match within a single millisecond and exclude that tick with the end edge.
 $first = $coverage.events[0]
 $tick = [DateTimeOffset]::FromFileTime([long]$first.filetime_100ns_utc).ToUnixTimeMilliseconds()

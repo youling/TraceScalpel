@@ -1,5 +1,7 @@
 //! Bounded, read-only lookbacks. These are neither live ETW events nor sealed evidence.
 mod native;
+mod recheck;
+pub(super) use recheck::recheck;
 #[cfg(test)]
 mod tests;
 
@@ -62,6 +64,8 @@ pub(super) fn catalog() -> Value {
     json!({
         "modules": [Source::Security.description(), Source::Defender.description()],
         "probe_method": "camera.probe_event_log", "query_method": "camera.query_event_log",
+        "recheck_method": "camera.recheck_event_log",
+        "recheck": recheck::budgets(),
         "maximum_rows": MAX_ROWS, "maximum_window_seconds": MAX_SECONDS,
         "cooperative_budget_ms": BUDGET.as_millis(),
         "window_options": ["last_seconds", "unix_ms"], "clock": "utc_filetime",
@@ -169,6 +173,7 @@ impl Failure {
     }
 }
 
+#[derive(Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
 struct Header {
     id: u16,
     record: u64,
@@ -194,7 +199,14 @@ pub(super) fn probe(request: Probe) -> io::Result<Value> {
     Ok(result)
 }
 
-pub(super) fn query(request: Query) -> io::Result<Value> {
+struct Resolved {
+    source: Source,
+    event_ids: Vec<u16>,
+    window: WindowMs,
+    limit: usize,
+}
+
+fn resolve(request: Query) -> io::Result<Resolved> {
     let Query {
         source,
         mut event_ids,
@@ -213,55 +225,96 @@ pub(super) fn query(request: Query) -> io::Result<Value> {
     if event_ids.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err(invalid());
     }
-    let window = window.resolve()?;
+    Ok(Resolved {
+        source,
+        event_ids,
+        window: window.resolve()?,
+        limit,
+    })
+}
+
+impl Resolved {
+    fn read(&self, deadline: Instant) -> Batch {
+        let module = self.source.module();
+        let mut rows = Vec::with_capacity(self.limit);
+        let outcome = self
+            .window
+            .filter(module.provider, &self.event_ids)
+            .and_then(|filter| {
+                native::read(module.channel, &filter, deadline, self.limit, &mut rows)
+            });
+        Batch::checked(self.window, &self.event_ids, rows, outcome)
+    }
+
+    fn receipt(&self, started: Instant) -> Value {
+        let mut result = receipt(self.source, started);
+        result["window_unix_ms"] = json!(self.window);
+        result["event_ids"] = json!(self.event_ids);
+        result["limit"] = json!(self.limit);
+        result
+    }
+}
+
+pub(super) fn query(request: Query) -> io::Result<Value> {
+    let spec = resolve(request)?;
     let started = Instant::now();
-    let mut rows = Vec::with_capacity(limit);
-    let outcome = window
-        .filter(module.provider, &event_ids)
-        .and_then(|filter| {
-            native::read(module.channel, &filter, started + BUDGET, limit, &mut rows)
-        });
-    let mut result = receipt(source, started);
-    result["window_unix_ms"] = json!(window);
-    result["event_ids"] = json!(event_ids);
-    result["limit"] = json!(limit);
-    result["coverage"] = summarize(window, &event_ids, rows, outcome);
+    let batch = spec.read(started + BUDGET);
+    let mut result = spec.receipt(started);
+    result["coverage"] = batch.coverage(&spec.event_ids);
     Ok(result)
 }
 
-fn summarize(
-    window: WindowMs,
-    ids: &[u16],
-    rows: Vec<Header>,
-    mut outcome: Result<bool, Failure>,
-) -> Value {
-    let mut counts: BTreeMap<_, usize> = ids.iter().map(|id| (*id, 0)).collect();
-    let mut events = Vec::with_capacity(rows.len());
-    let range = WindowMs::filetime(window.start)..WindowMs::filetime(window.end);
-    for row in rows {
-        if !range.contains(&row.ticks) || !counts.contains_key(&row.id) || row.record == 0 {
-            outcome = Err(Failure("header_scope", ERROR_INVALID_DATA));
-            break;
-        }
-        *counts.get_mut(&row.id).unwrap() += 1;
-        events.push(
-            json!({"event_id": row.id, "record_id": row.record.to_string(),
-            "filetime_100ns_utc": row.ticks.to_string()}),
-        );
+impl Header {
+    fn value(&self) -> Value {
+        json!({"event_id": self.id, "record_id": self.record.to_string(),
+               "filetime_100ns_utc": self.ticks.to_string()})
     }
-    let state = match &outcome {
-        Err(failure) if events.is_empty() => failure.kind(),
-        Err(_) => "partial",
-        Ok(true) => "truncated",
-        Ok(false) if events.is_empty() => "no_matches",
-        Ok(false) => "ok",
-    };
-    json!({
-        "state": state, "failure": outcome.as_ref().err().map(Failure::detail),
-        "query_exhausted": matches!(outcome, Ok(false)),
-        "source_completeness": "unknown", "qpc_alignment": "unverified",
-        "process_attribution": "unknown", "order": "reverse_channel",
-        "returned_counts": (outcome.is_ok() || !events.is_empty()).then_some(counts),
-        "events": events,
-    })
+}
+
+struct Batch {
+    rows: Vec<Header>,
+    outcome: Result<bool, Failure>,
+}
+
+impl Batch {
+    fn checked(
+        window: WindowMs,
+        ids: &[u16],
+        mut rows: Vec<Header>,
+        mut outcome: Result<bool, Failure>,
+    ) -> Self {
+        let range = WindowMs::filetime(window.start)..WindowMs::filetime(window.end);
+        if let Some(bad) = rows.iter().position(|row| {
+            !range.contains(&row.ticks) || !ids.contains(&row.id) || row.record == 0
+        }) {
+            outcome = Err(Failure("header_scope", ERROR_INVALID_DATA));
+            rows.truncate(bad);
+        }
+        Self { rows, outcome }
+    }
+
+    fn state(&self) -> &'static str {
+        match &self.outcome {
+            Err(failure) if self.rows.is_empty() => failure.kind(),
+            Err(_) => "partial",
+            Ok(true) => "truncated",
+            Ok(false) if self.rows.is_empty() => "no_matches",
+            Ok(false) => "ok",
+        }
+    }
+
+    fn coverage(&self, ids: &[u16]) -> Value {
+        let mut counts: BTreeMap<_, usize> = ids.iter().map(|id| (*id, 0)).collect();
+        for row in &self.rows {
+            *counts.get_mut(&row.id).unwrap() += 1;
+        }
+        json!({
+            "state": self.state(), "failure": self.outcome.as_ref().err().map(Failure::detail),
+            "query_exhausted": matches!(self.outcome, Ok(false)),
+            "source_completeness": "unknown", "qpc_alignment": "unverified",
+            "process_attribution": "unknown", "order": "reverse_channel",
+            "returned_counts": (self.outcome.is_ok() || !self.rows.is_empty()).then_some(counts),
+            "events": self.rows.iter().map(Header::value).collect::<Vec<_>>(),
+        })
+    }
 }
