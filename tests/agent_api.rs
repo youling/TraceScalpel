@@ -430,3 +430,256 @@ fn native_etl_evidence_reopens_and_pages_across_all_backends() {
         assert_eq!(unqueryable["error"]["data"]["kind"], "InvalidData");
     }
 }
+
+#[test]
+fn runtime_timeline_rpc_boundaries_and_sealed_replay() {
+    let scratch = Scratch::new();
+    let mut client = EvidenceClient::start(&scratch);
+    let manifest = client.ok(
+        "camera.record_fixture",
+        json!({"backend":"sqlite", "source":"etw_owned"}),
+    );
+    assert_eq!(manifest["rows"], 64);
+    let capture = manifest["capture_id"].as_str().unwrap();
+    let first = client.ok(
+        "camera.query_events",
+        json!({"capture_id":capture, "limit":1}),
+    );
+    let tick = decimal(&first["events"][0]["qpc"]);
+    let tick_s = tick.to_string();
+    let end = (tick + 1).to_string();
+    let outside = (decimal(&manifest["qpc_start"]) - 1).to_string();
+    fs::write(
+        scratch.0.join("runtime-sample.jsonl"),
+        format!(
+            "{}\n{}\n{}\n",
+            json!({"seq":1,"qpc":tick_s}),
+            json!({"type":"send","payload":{"seq":2,"qpc":tick_s}}),
+            json!({"seq":3,"qpc":outside})
+        ),
+    )
+    .unwrap();
+    let clock = json!({"domain":manifest["qpc_clock_domain"], "frequency_hz":manifest["frequency_hz"], "same_boot":true});
+    let params =
+        json!({"capture_id":capture,"adapter":"frida.timing.v1","input_id":"sample","clock":clock});
+    fn tree(root: &std::path::Path) -> Vec<PathBuf> {
+        fn visit(root: &std::path::Path, out: &mut Vec<PathBuf>) {
+            for entry in fs::read_dir(root).unwrap() {
+                let path = entry.unwrap().path();
+                out.push(path.clone());
+                if path.is_dir() {
+                    visit(&path, out);
+                }
+            }
+        }
+        let mut paths = Vec::new();
+        visit(root, &mut paths);
+        paths.sort();
+        paths
+    }
+    let before = tree(&scratch.0);
+    client.ok("camera.plan_runtime_import", params.clone());
+    assert_eq!(tree(&scratch.0), before, "preflight created derived files");
+    let imported = client.ok("camera.import_runtime", params.clone());
+    let timeline = imported["timeline_id"].as_str().unwrap();
+    let query = json!({"timeline_id":timeline,"qpc_start":tick_s,"qpc_end":end});
+    let mut cursor = Value::Null;
+    let mut paged = Vec::new();
+    for _ in 0..67 {
+        let mut request = query.clone();
+        request["limit"] = json!(1);
+        request["cursor"] = cursor.clone();
+        let page = client.ok("camera.query_timeline", request);
+        let events = page["events"].as_array().unwrap();
+        assert!(events.len() <= 1);
+        paged.extend(events.iter().cloned());
+        let next = page["next_cursor"].clone();
+        if next.is_null() {
+            break;
+        }
+        assert_ne!(next, cursor);
+        cursor = next;
+    }
+    let mut all_request = query.clone();
+    all_request["limit"] = json!(100);
+    let all = client.ok("camera.query_timeline", all_request);
+    assert_eq!(paged, *all["events"].as_array().unwrap());
+    assert_eq!(
+        paged
+            .iter()
+            .filter(|event| event["source"] == "frida.timing.v1")
+            .count(),
+        2
+    );
+    assert!(paged.iter().any(|event| event["source"] == "etw_owned"));
+    assert!(paged.iter().all(|event| decimal(&event["qpc"]) == tick));
+    let mut first_request = query.clone();
+    first_request["limit"] = json!(1);
+    let first_page = client.ok("camera.query_timeline", first_request);
+    let saved_cursor = first_page["next_cursor"].clone();
+    assert!(!saved_cursor.is_null());
+    let mut wrong_window = query.clone();
+    wrong_window["qpc_end"] = json!((tick + 2).to_string());
+    wrong_window["cursor"] = saved_cursor.clone();
+    assert!(
+        client
+            .call("camera.query_timeline", wrong_window)
+            .get("error")
+            .is_some()
+    );
+    fs::copy(
+        scratch.0.join("runtime-sample.jsonl"),
+        scratch.0.join("runtime-second.jsonl"),
+    )
+    .unwrap();
+    let mut second_params = params.clone();
+    second_params["input_id"] = json!("second");
+    let second = client.ok("camera.import_runtime", second_params);
+    assert_ne!(second["timeline_id"], imported["timeline_id"]);
+    let mut wrong_timeline = query.clone();
+    wrong_timeline["timeline_id"] = second["timeline_id"].clone();
+    wrong_timeline["cursor"] = saved_cursor;
+    assert!(
+        client
+            .call("camera.query_timeline", wrong_timeline)
+            .get("error")
+            .is_some()
+    );
+    let unplaced = client.ok(
+        "camera.query_timeline",
+        json!({"timeline_id":timeline,"view":"unplaced"}),
+    );
+    assert_eq!(unplaced["events"].as_array().unwrap().len(), 1);
+    assert_eq!(unplaced["events"][0]["qpc"], outside);
+
+    for (id, clock_override) in [
+        ("unclocked", Value::Null),
+        (
+            "mismatch",
+            json!({
+                "domain":manifest["qpc_clock_domain"], "frequency_hz":(decimal(&manifest["frequency_hz"])+1).to_string(), "same_boot":true
+            }),
+        ),
+    ] {
+        fs::write(
+            scratch.0.join(format!("runtime-{id}.jsonl")),
+            format!("{}\n", json!({"seq":1,"qpc":tick_s})),
+        )
+        .unwrap();
+        let mut request = json!({"capture_id":capture,"adapter":"frida.timing.v1","input_id":id});
+        if !clock_override.is_null() {
+            request["clock"] = clock_override;
+        }
+        let result = client.ok("camera.import_runtime", request);
+        let id = &result["timeline_id"];
+        let merged = client.ok(
+            "camera.query_timeline",
+            json!({"timeline_id":id,"limit":100}),
+        );
+        assert!(
+            merged["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|event| event["source"] == "etw_owned")
+        );
+        let separate = client.ok(
+            "camera.query_timeline",
+            json!({"timeline_id":id,"view":"unplaced"}),
+        );
+        assert_eq!(separate["events"].as_array().unwrap().len(), 1);
+        assert_eq!(separate["events"][0]["source"], "frida.timing.v1");
+    }
+    for invalid in [
+        json!({"capture_id":capture,"adapter":"frida.timing.v1","input_id":"../sample"}),
+        json!({"capture_id":capture,"adapter":"unknown","input_id":"sample"}),
+        json!({"capture_id":capture,"adapter":"frida.timing.v1","input_id":"sample","path":"runtime-sample.jsonl"}),
+    ] {
+        for method in ["camera.plan_runtime_import", "camera.import_runtime"] {
+            assert!(client.call(method, invalid.clone()).get("error").is_some());
+        }
+    }
+    fs::write(scratch.0.join("runtime-bad.jsonl"), b"{not json}\n").unwrap();
+    let bad = json!({"capture_id":capture,"adapter":"frida.timing.v1","input_id":"bad"});
+    assert!(
+        client
+            .call("camera.import_runtime", bad)
+            .get("error")
+            .is_some()
+    );
+    fs::OpenOptions::new()
+        .append(true)
+        .open(scratch.0.join(capture).join("source.etl"))
+        .unwrap()
+        .write_all(b"changed")
+        .unwrap();
+    assert!(
+        client
+            .call("camera.query_timeline", json!({"timeline_id":timeline}))
+            .get("error")
+            .is_some()
+    );
+    assert!(
+        client
+            .call("camera.import_runtime", params)
+            .get("error")
+            .is_some()
+    );
+}
+
+#[test]
+fn runtime_import_bounds_loss_and_supplement_integrity() {
+    let scratch = Scratch::new();
+    let mut client = EvidenceClient::start(&scratch);
+    let manifest = client.ok(
+        "camera.record_fixture",
+        json!({"backend":"segments","source":"etw_owned"}),
+    );
+    let input = scratch.0.join("runtime-probe.jsonl");
+    let pid = &manifest["capture_id"];
+    let mut req = json!({"capture_id":pid,"input_id":"probe","adapter":"frida.diagnostics.v1"});
+    let plan = "camera.plan_runtime_import";
+    let import = "camera.import_runtime";
+    let query = "camera.query_timeline";
+    let row=br#"{"kind":"hook_event","event":"first_hit","epoch_ms":1000,"driver_pid":123,"sample":{"caller_module":"SENTINEL","hit_index":2}}"#;
+    fs::write(&input, row).unwrap();
+    let preview = client.ok(plan, req.clone());
+    assert_eq!(preview["clock_state"], "host_not_attested");
+    assert_eq!(preview["receipt"]["coverage"]["clock_unaligned"], 1);
+    req["expected_sha256"] = preview["receipt"]["input_sha256"].clone();
+    fs::write(&input, [row.as_slice(), b"\n"].concat()).unwrap();
+    assert!(client.call(import, req.clone())["error"].is_object());
+    fs::write(&input, row).unwrap();
+    let sealed = client.ok(import, req.clone());
+    let id = sealed["timeline_id"].as_str().unwrap();
+    assert_eq!(preview["planned_timeline_id"], id);
+    assert_eq!(client.ok(import, req.clone()), sealed);
+    assert_eq!(sealed["loss_state"], "unknown");
+    let outside = client.ok(
+        query,
+        json!({"timeline_id":id,"qpc_start":"1","qpc_end":"2"}),
+    );
+    assert_eq!(outside["window_coverage"]["etw"], "outside_capture");
+    assert_eq!(outside["events"], json!([]));
+    let file = scratch.0.join(id).join("timeline.jsonl");
+    let mut data = fs::read_to_string(&file).unwrap();
+    assert!(!data.contains("SENTINEL"));
+    data.push(' ');
+    fs::write(&file, data).unwrap();
+    assert!(client.call(query, json!({"timeline_id":id}))["error"].is_object());
+    assert!(client.call(import, req.clone())["error"].is_object());
+    req.as_object_mut().unwrap().remove("expected_sha256");
+    req["adapter"] = json!("frida.timing.v1");
+    for bad in [
+        b"{\"seq\":1}\n{\"seq\":1}".to_vec(),
+        vec![b' '; 262145],
+        b"{\"seq\":1,\"data\":1}".to_vec(),
+    ] {
+        fs::write(&input, bad).unwrap();
+        assert!(client.call(plan, req.clone())["error"].is_object());
+    }
+    let oversized = fs::File::create(&input).unwrap();
+    oversized.set_len(8 * 1024 * 1024 + 1).unwrap();
+    drop(oversized);
+    assert!(client.call(import, req)["error"].is_object());
+}

@@ -9,6 +9,7 @@ mod survey;
 mod timebase;
 
 use etw::live_survey;
+use evidence::runtime;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json, value::RawValue};
 use std::collections::BTreeMap;
@@ -222,7 +223,8 @@ fn handle(
                     "camera.verify_capture", "camera.query_events", "camera.inspect_storage",
                     "camera.survey_idle", "camera.record_target", "camera.start_capture", "camera.plan_capture",
                     "camera.capture_status", "camera.mark", "camera.stop_capture",
-                    "camera.probe_event_log", "camera.query_event_log", "camera.recheck_event_log"
+                    "camera.probe_event_log", "camera.query_event_log", "camera.recheck_event_log",
+                    "camera.plan_runtime_import", "camera.import_runtime", "camera.query_timeline"
                 ][..] },
                 "storage_backends": if survey_only { &[][..] } else { &["sqlite", "segments", "redb"][..] },
                 "fixture_sources": if survey_only { &[][..] } else { &["fixture_self_report", "etw_owned"][..] },
@@ -230,6 +232,7 @@ fn handle(
                 "transport": "JSON-RPC 2.0 over stdio, one request per line",
                 "max_request_bytes": MAX_LINE_BYTES,
                 "event_log": (!survey_only).then(event_log::catalog),
+                "runtime_import": (!survey_only).then(runtime::catalog),
                 "system_survey": {"aggregate_only": true, "requires_elevation": true, "maximum_seconds": 120,
                     "file_activity_profiles": ["full", "initiation"], "default_file_activity": "full"},
                 "target_recording": (!survey_only).then(|| json!({
@@ -278,6 +281,18 @@ fn handle(
             -32602,
             "Invalid params. Omit params or provide an empty object.",
         ),
+        ("camera.import_runtime" | "camera.plan_runtime_import" | "camera.query_timeline", _)
+            if !respond =>
+        {
+            return None;
+        }
+        ("camera.plan_runtime_import", _) => {
+            evidence_response(id, object.get("params"), runtime::plan)
+        }
+        ("camera.import_runtime", _) => {
+            evidence_response(id, object.get("params"), runtime::import)
+        }
+        ("camera.query_timeline", _) => evidence_response(id, object.get("params"), runtime::query),
         ("camera.record_fixture", _) => {
             evidence_response(id, object.get("params"), evidence::record)
         }

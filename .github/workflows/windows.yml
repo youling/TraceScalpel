@@ -152,6 +152,8 @@ jobs:
           ./validation/event_log_visibility.ps1 -BinaryDirectory $result.extracted
           ./validation/target_recording.ps1 -BinaryDirectory $result.extracted
           ./validation/observation_session.ps1 -BinaryDirectory $result.extracted
+          python -B ./validation/runtime_timeline.py $result.extracted
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Host "Package commit $($result.source_commit), ZIP SHA-256 $($result.sha256)"
       - name: Verify a packaged action handoff and independent replay
         timeout-minutes: 3

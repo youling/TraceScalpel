@@ -158,6 +158,12 @@ fn matches_path(path: &str, prefix: &str) -> bool {
 }
 
 impl Request {
+    pub(crate) fn contains_instance(&self, pid: u32, creation: u64) -> bool {
+        self.processes.iter().any(|process| {
+            process.pid == pid && process.creation_filetime.parse::<u64>().ok() == Some(creation)
+        })
+    }
+
     pub(crate) fn contains_pid(&self, pid: u32) -> bool {
         self.processes.iter().any(|process| process.pid == pid)
     }
