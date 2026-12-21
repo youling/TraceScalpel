@@ -17,8 +17,8 @@ pub struct Clock {
 pub struct UtcCalibration {
     source: String,
     pub qpc_before: String,
-    qpc_after: String,
-    filetime_100ns_since_1601_utc: String,
+    pub(crate) qpc_after: String,
+    pub(crate) filetime_100ns_since_1601_utc: String,
 }
 
 pub fn qpc() -> io::Result<i64> {

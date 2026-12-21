@@ -1,6 +1,6 @@
 [package]
 name = "tracescalpel"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 default-run = "tracescalpel"
 description = "Headless Windows tracing for AI agents"
@@ -20,6 +20,7 @@ rusqlite = { version = "=0.40.2", features = ["bundled"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["arbitrary_precision", "raw_value"] }
 sha2 = "=0.10.9"
+time = { version = "=0.3.55", default-features = false, features = ["parsing"] }
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security",

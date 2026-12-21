@@ -13,6 +13,8 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
+pub(crate) mod runtime;
+
 #[cfg(test)]
 mod validation;
 
@@ -560,6 +562,10 @@ fn seal_capture(
 }
 
 fn load_manifest(dir: &Path, capture_id: &str) -> io::Result<Manifest> {
+    manifest_with_digest(dir, capture_id).map(|(m, _)| m)
+}
+
+fn manifest_with_digest(dir: &Path, capture_id: &str) -> io::Result<(Manifest, String)> {
     let metadata = fs::symlink_metadata(dir)?;
     if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(io::Error::new(
@@ -567,9 +573,14 @@ fn load_manifest(dir: &Path, capture_id: &str) -> io::Result<Manifest> {
             "invalid evidence directory",
         ));
     }
-    let manifest: Manifest = serde_json::from_reader(
-        plain_file(&dir.join("manifest.json"), MAX_MANIFEST_BYTES)?.take(MAX_MANIFEST_BYTES + 1),
-    )?;
+    let mut bytes = Vec::new();
+    plain_file(&dir.join("manifest.json"), MAX_MANIFEST_BYTES)?
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(invalid_data("oversized manifest"));
+    }
+    let manifest: Manifest = serde_json::from_slice(&bytes)?;
     if manifest.version != SCHEMA_VERSION
         || manifest.capture_id != capture_id
         || manifest.qpc_clock_domain != format!("{capture_id}:qpc")
@@ -587,7 +598,7 @@ fn load_manifest(dir: &Path, capture_id: &str) -> io::Result<Manifest> {
             "invalid evidence manifest",
         ));
     }
-    Ok(manifest)
+    Ok((manifest, format!("{:x}", Sha256::digest(bytes))))
 }
 
 fn load_capture(capture_id: &str) -> io::Result<(PathBuf, Manifest)> {

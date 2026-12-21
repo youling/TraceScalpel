@@ -42,8 +42,8 @@ function Exchange-OwnedBytes {
     $clientStream.ReadExactly($readback)
 }
 
-function Read-Page($Parameters) {
-    $request = @{jsonrpc = '2.0'; id = 1; method = 'camera.query_events'; params = $Parameters}
+function Read-Page($Parameters, [string]$Method = 'camera.query_events') {
+    $request = @{jsonrpc = '2.0'; id = 1; method = $Method; params = $Parameters}
     $reply = $request | ConvertTo-Json -Depth 9 -Compress | & $readerExe | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or $reply.error -or $reply.id -ne 1 -or !$reply.result) {
         throw "Independent reader failed: $($reply | ConvertTo-Json -Depth 8 -Compress)"
@@ -184,6 +184,28 @@ try {
     }
     Write-Host "Independent reader confirmed $($actual.Count) marked TCP send/receive events on the established connection."
     Write-Host 'The native TCP selection retained no UDP rows after an owned UDP exchange.'
+
+    # Reuse the sealed owned capture and its two known marker ticks. No new session.
+    $demo = Join-Path $root 'runtime-owned.jsonl'
+    @(
+        @{seq=1; qpc=$start.marker.qpc; pid=$PID; creation_filetime=$filetime.ToString()}
+        @{seq=2; qpc=$end.marker.qpc; pid=$PID; creation_filetime=$filetime.ToString()}
+        @{seq=4; qpc=$start.marker.qpc; pid=$PID; creation_filetime=($filetime+1).ToString()}
+    ) | ForEach-Object { ConvertTo-Json -InputObject $_ -Compress } | Set-Content -LiteralPath $demo -Encoding utf8
+    $import = Read-Page @{
+        capture_id=$sealed.capture_id; adapter='frida.timing.v1'; input_id='owned'
+        clock=@{domain=$whole.qpc_clock_domain; frequency_hz=$whole.qpc_frequency_hz; same_boot=$true}
+    } 'camera.import_runtime'
+    $timeline = Read-Page @{timeline_id=$import.timeline_id; marker_range=$range.marker_range} 'camera.query_timeline'
+    $placed = @($timeline.events | Where-Object source -eq 'frida.timing.v1')
+    $separate = Read-Page @{timeline_id=$import.timeline_id; view='unplaced'} 'camera.query_timeline'
+    if ($timeline.window_coverage.runtime_placed_in_window -ne 1 -or
+        $placed.Count -ne 1 -or $placed[0].instance -ne 'matched' -or $placed[0].sequence -ne '1' -or
+        $separate.events.Count -ne 1 -or $separate.events[0].placement -ne 'wrong_instance' -or
+        $import.receipt.coverage.sequence_gaps -ne 1 -or $import.loss_state -ne 'gaps_or_drops') {
+        throw 'Expected one matched start, excluded end and separate mismatched process instance.'
+    }
+    Write-Host 'Verified owned ETW and synthetic timing with marker range, PID reuse and gap controls.'
 
     $params.capture.processes[0].creation_filetime = ($filetime + 1).ToString()
     $rejected = Invoke-Control 'camera.start_capture' $params

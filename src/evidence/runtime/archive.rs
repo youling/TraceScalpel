@@ -1,0 +1,137 @@
+//! One immutable, content-addressed supplement. The parent capture is never modified.
+use super::{
+    Entry, Header, MAX_ARTIFACT_BYTES, MAX_LINES, MAX_MANIFEST_BYTES, Path, VERSION,
+    evidence_directory, input_error, invalid_data, io, plain_file,
+};
+use crate::fixture;
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    io::{Read, Write},
+    os::windows::fs::MetadataExt,
+};
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+const FILE: &str = "timeline.jsonl";
+
+pub(super) fn encode(header: &Header, entries: &[Entry]) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut remaining = MAX_ARTIFACT_BYTES;
+    super::super::write_json_line(&mut bytes, header, &mut remaining)?;
+    for row in entries {
+        super::super::write_json_line(&mut bytes, row, &mut remaining)?;
+    }
+    Ok(bytes)
+}
+
+pub(super) fn id(bytes: &[u8]) -> String {
+    format!("timeline-{:x}", Sha256::digest(bytes))
+}
+
+fn read(dir: &Path, expected: &str) -> io::Result<Vec<u8>> {
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(invalid_data("invalid timeline directory"));
+    }
+    let mut bytes = Vec::new();
+    plain_file(&dir.join(FILE), MAX_ARTIFACT_BYTES)?
+        .take(MAX_ARTIFACT_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_ARTIFACT_BYTES || id(&bytes) != expected {
+        return Err(invalid_data("timeline digest mismatch"));
+    }
+    Ok(bytes)
+}
+
+pub(super) fn publish(name: &str, bytes: &[u8]) -> io::Result<()> {
+    let root = evidence_directory()?;
+    let dest = root.join(name);
+    if dest.try_exists()? {
+        return read(&dest, name).map(drop);
+    }
+    let temp = root.join(format!("pending-{}", fixture::new_etw_capture_id()?));
+    fs::create_dir(&temp)?;
+    let file = temp.join(FILE);
+    let result = (|| {
+        let mut w = File::create_new(&file)?;
+        w.write_all(bytes)?;
+        w.sync_all()?;
+        drop(w);
+        match fs::rename(&temp, &dest) {
+            Ok(()) => Ok(()),
+            Err(_) if dest.try_exists()? => read(&dest, name).map(drop),
+            Err(e) => Err(e),
+        }
+    })();
+    if temp.try_exists().unwrap_or(false) {
+        let _ = fs::remove_file(file);
+        let _ = fs::remove_dir(temp);
+    }
+    result
+}
+
+pub(super) fn open(name: &str) -> io::Result<Vec<u8>> {
+    if !name.strip_prefix("timeline-").is_some_and(|s| {
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }) {
+        return Err(input_error("invalid timeline ID"));
+    }
+    read(&evidence_directory()?.join(name), name)
+}
+
+pub(super) struct Archive<'a> {
+    pub header: Header,
+    lines: Vec<&'a [u8]>,
+}
+
+impl<'a> Archive<'a> {
+    pub fn parse(bytes: &'a [u8]) -> io::Result<Self> {
+        let mut lines = bytes
+            .strip_suffix(b"\n")
+            .ok_or_else(|| invalid_data("incomplete timeline"))?
+            .split(|&b| b == b'\n');
+        let first = lines
+            .next()
+            .filter(|l| l.len() as u64 <= MAX_MANIFEST_BYTES)
+            .ok_or_else(|| invalid_data("missing timeline header"))?;
+        let header: Header = serde_json::from_slice(first)?;
+        let lines: Vec<_> = lines.take(MAX_LINES + 1).collect();
+        if header.schema != VERSION
+            || lines.len() > MAX_LINES
+            || header.coverage.rows != lines.len()
+            || header.coverage.placed > lines.len()
+            || !super::REGISTRY.iter().any(|a| a.id == header.adapter)
+        {
+            return Err(invalid_data("invalid timeline header"));
+        }
+        Ok(Self { header, lines })
+    }
+
+    pub fn entry(&self, index: usize) -> io::Result<Entry> {
+        let bytes = self
+            .lines
+            .get(index)
+            .ok_or_else(|| invalid_data("invalid timeline position"))?;
+        Ok(serde_json::from_slice(bytes)?)
+    }
+
+    // All placed rows are sorted on import. Seek without decoding preceding pages.
+    pub fn lower_bound(&self, key: (u64, usize)) -> io::Result<usize> {
+        let (mut lo, mut hi) = (0, self.header.coverage.placed);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let e = self.entry(mid)?;
+            let qpc = e
+                .sort_tick()
+                .ok_or_else(|| invalid_data("missing QPC in timeline"))?;
+            if (qpc, e.line) < key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(lo)
+    }
+}

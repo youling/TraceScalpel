@@ -11,6 +11,12 @@ TraceScalpel is API First. Agent clients call its headless JSON-RPC interface.
 The [Agent API contract](docs/AGENT-API.md) covers discovery, compatible artifacts
 and invocation on a managed node.
 
+For [offline runtime timelines](docs/RUNTIME-TIMELINE.md), use
+`camera.plan_runtime_import`, `camera.import_runtime` and `camera.query_timeline`
+with an existing ETW capture. A saved Frida diagnostic export can be displayed at
+estimated UTC millisecond granularity. A separate timing projection accepts
+source QPC ticks. The reader never starts a probe or changes the original capture.
+
 For [Windows Security auditing and Defender history](docs/WINDOWS-EVENT-LOG.md),
 use `camera.probe_event_log` and `camera.query_event_log` with `tracescalpel.exe`.
 Choose one local source, event IDs, a UTC window and a row limit. This optional
