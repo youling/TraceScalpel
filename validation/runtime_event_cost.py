@@ -2,7 +2,7 @@
 
 Example:
     python validation/runtime_event_cost.py --candidate new/tracescalpel.exe
-        --fixture evidence/etw-owned --work-dir C:/scratch --repeats 7
+        --fixture evidence/etw-owned --work-dir scratch --repeats 7
 """
 
 import argparse
@@ -230,7 +230,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--candidate", type=Path, required=True, help="new tracescalpel.exe with both event adapters")
     parser.add_argument("--fixture", type=Path, required=True, help="sealed owned ETW marker directory")
-    parser.add_argument("--work-dir", type=Path, default=Path.home(), help="existing parent directory on C: for disposable files")
+    parser.add_argument("--work-dir", type=Path, default=Path.home(), help="existing parent directory for disposable files")
     parser.add_argument("--repeats", type=int, default=7, help="measured pairs")
     parser.add_argument("--warmups", type=int, default=1, help="unmeasured pairs")
     args = parser.parse_args()
@@ -239,8 +239,8 @@ def main():
     if args.repeats < 1 or args.warmups < 0:
         parser.error("provide positive repeats and nonnegative warmups")
     work_dir = args.work_dir.resolve(strict=True)
-    if work_dir.drive.casefold() != "c:" or not work_dir.is_dir():
-        parser.error("--work-dir must be an existing directory on C:")
+    if not work_dir.is_dir():
+        parser.error("--work-dir must be an existing directory")
     fixture = args.fixture.resolve(strict=True)
     if work_dir == fixture or fixture in work_dir.parents:
         parser.error("--work-dir must be outside the source fixture")
