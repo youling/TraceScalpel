@@ -3,41 +3,68 @@ use super::{Deserialize, Serialize, Value, input_error, io, json};
 use serde::de::{self, Deserializer, Visitor};
 use std::fmt;
 
+use super::stream;
 use super::{
     DEFAULT_TOLERANCE, Diagnostics, Import, MAX_TOLERANCE, Manifest, clock,
     observation::Observation,
 };
-type Decode = fn(&[u8], usize, u32) -> io::Result<(Timing, Option<Box<Observation>>)>;
+use std::num::NonZeroU32;
+
+type EventDecoder = fn(&[u8]) -> Option<(Timing, NonZeroU32)>;
+#[derive(Clone, Copy)]
+enum Decoder {
+    Timing,
+    Diagnostics,
+    Events(&'static str, EventDecoder),
+}
+pub(super) struct Decoded {
+    pub timing: Timing,
+    pub diagnostic: Option<Box<Observation>>,
+    pub tid: Option<NonZeroU32>,
+}
+
 pub(super) struct RuntimeProbeAdapter {
     pub id: &'static str,
-    decode: Decode,
-    wall_time: bool,
+    decode: Decoder,
     description: &'static str,
 }
 
 pub(super) const REGISTRY: &[RuntimeProbeAdapter] = &[
     RuntimeProbeAdapter {
         id: "frida.timing.v1",
-        decode: |line, _, _| frida_timing(line).map(|t| (t, None)),
-        wall_time: false,
+        decode: Decoder::Timing,
         description: "Offline JSONL timing projection or saved send envelopes with timing-only payloads",
     },
     RuntimeProbeAdapter {
         id: "frida.diagnostics.v1",
-        decode: super::legacy::decode,
-        wall_time: true,
+        decode: Decoder::Diagnostics,
         description: "Saved diagnostic events, cumulative snapshots, readiness and health. UTC estimates only.",
+    },
+    RuntimeProbeAdapter {
+        id: "runtime.events.v1",
+        decode: Decoder::Events("event", stream::event),
+        description: "Versioned stream header and strict event metadata",
+    },
+    RuntimeProbeAdapter {
+        id: "frida.events.v1",
+        decode: Decoder::Events("envelope", super::frida::event),
+        description: "Versioned stream header and saved send envelopes containing event metadata",
     },
 ];
 
 impl RuntimeProbeAdapter {
     pub fn contract(&self) -> Value {
+        let wall_time = matches!(self.decode, Decoder::Diagnostics);
         let mut info = json!({"id":self.id,"role":"observation","format":"jsonl","version":1,
-            "description":self.description,"clock":if self.wall_time {"estimated_utc_ms"}else{"event_qpc"},"live":false,"requires_elevation":false});
-        if self.wall_time {
+            "description":self.description,"clock":if wall_time {"estimated_utc_ms"}else{"event_qpc"},"live":false,"requires_elevation":false});
+        if wall_time {
             info["options"] = json!({"same_host_timestamp_tolerance_ms":super::DEFAULT_TOLERANCE,
                 "unattested_timestamp_tolerance_ms":0,"anchor_tolerance_ms":super::DEFAULT_TOLERANCE,
                 "max_tolerance_ms":super::MAX_TOLERANCE,"normalization":"outer-wins"});
+        }
+        if let Decoder::Events(framing, _) = self.decode {
+            info["stream"] = json!({"schema":stream::SCHEMA,"row_definition":framing,"header_line":1,"first_event_line":2,
+              "schema_file":"schemas/runtime-event.v1.schema.json","clock_binding":"request","totals":"header"});
         }
         info
     }
@@ -46,7 +73,7 @@ impl RuntimeProbeAdapter {
 // Per-request state belongs to the selected decoder. Listing the registry
 // cannot open a capture or initialize an unused clock model.
 pub(super) struct Bound {
-    decode: Decode,
+    decode: Decoder,
     tolerance: u32,
     pub clock_state: &'static str,
     pub calibration: Option<clock::Calibration>,
@@ -64,7 +91,7 @@ pub(super) fn bind(request: &Import, base: &Manifest) -> io::Result<Bound> {
         calibration: None,
         diagnostics: None,
     };
-    if plugin.wall_time {
+    if matches!(plugin.decode, Decoder::Diagnostics) {
         let tolerance = request
             .timestamp_tolerance_ms
             .unwrap_or(if request.same_host {
@@ -89,28 +116,57 @@ pub(super) fn bind(request: &Import, base: &Manifest) -> io::Result<Bound> {
         {
             return Err(input_error("diagnostic options require a UTC adapter"));
         }
+        if bound.has_header() && request.reported_drops.is_some() {
+            return Err(input_error("stream loss totals belong only in the header"));
+        }
         bound.clock_state = clock::classify(request.clock.as_ref(), base)?;
     }
     Ok(bound)
 }
 impl Bound {
-    pub fn decode(
-        &self,
-        data: &[u8],
-        line: usize,
-    ) -> io::Result<(Timing, Option<Box<Observation>>)> {
-        (self.decode)(data, line, self.tolerance).map_err(|err| {
-            if err
-                .get_ref()
-                .is_some_and(|e| e.is::<super::observation::Conflict>())
-            {
-                return err;
-            }
+    pub fn has_header(&self) -> bool {
+        matches!(self.decode, Decoder::Events(..))
+    }
+    pub fn decode(&self, data: &[u8], line: usize) -> io::Result<Decoded> {
+        let invalid = || {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("invalid timing metadata on line {line}"),
             )
-        })
+        };
+        match self.decode {
+            Decoder::Timing => Ok(Decoded {
+                timing: frida_timing(data).map_err(|_| invalid())?,
+                diagnostic: None,
+                tid: None,
+            }),
+            Decoder::Diagnostics => {
+                let (timing, diagnostic) = super::legacy::decode(data, line, self.tolerance)
+                    .map_err(|err| {
+                        if err
+                            .get_ref()
+                            .is_some_and(|e| e.is::<super::observation::Conflict>())
+                        {
+                            err
+                        } else {
+                            invalid()
+                        }
+                    })?;
+                Ok(Decoded {
+                    timing,
+                    diagnostic,
+                    tid: None,
+                })
+            }
+            Decoder::Events(_, parse) => {
+                let (timing, tid) = parse(data).ok_or_else(invalid)?;
+                Ok(Decoded {
+                    timing,
+                    diagnostic: None,
+                    tid: Some(tid),
+                })
+            }
+        }
     }
 }
 

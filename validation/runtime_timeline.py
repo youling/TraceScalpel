@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
 TOKENS = []
@@ -43,7 +44,7 @@ def read_timeline(executable, root, timeline_id):
     events = []
     cursor = None
     seen = set()
-    for _ in range(16):
+    for _ in range(24):
         page = call(executable, root, "camera.query_timeline", {
             "timeline_id": timeline_id, "limit": 9, "cursor": cursor,
         })
@@ -61,6 +62,46 @@ def read_timeline(executable, root, timeline_id):
     raise ValueError("Timeline pagination exceeded its bound")
 
 
+def check_streams(package, executable, root, manifest, tick):
+    schema = json.loads((package / "schemas/runtime-event.v1.schema.json").read_bytes())
+    generator = package / "examples/runtime_events.py"
+    expected = None
+    for adapter, flag in [("runtime.events.v1", []), ("frida.events.v1", ["--envelope"])]:
+        demo = subprocess.run([sys.executable, "-B", str(generator), *flag],
+                              capture_output=True, check=True, timeout=20)
+        header, *rows = map(json.loads, demo.stdout.splitlines())
+        if len(rows) != 100 or header["schema"] != schema["$defs"]["streamHeader"]["properties"]["schema"]["const"]:
+            raise ValueError("Packaged contract and example disagree")
+        # The sample clock is fictional. Bind these synthetic rows only to the
+        # time of a marker in this test's freshly created owned capture.
+        header.update(clock_domain=manifest["qpc_clock_domain"], frequency_hz=manifest["frequency_hz"])
+        for record in rows:
+            (record["payload"] if flag else record)["qpc"] = tick
+        path = root / "runtime-batch.jsonl"
+        path.write_text("".join(json.dumps(row) + "\n" for row in [header, *rows]), encoding="utf-8")
+        params = {"adapter": adapter, "capture_id": manifest["capture_id"], "input_id": "batch",
+                  "clock": {"domain": header["clock_domain"], "frequency_hz": header["frequency_hz"],
+                            "same_boot": True}}
+        plan = call(executable, root, "camera.plan_runtime_import", params)
+        params["expected_sha256"] = plan["receipt"]["input_sha256"]
+        sealed = call(executable, root, "camera.import_runtime", params)
+        if sealed["timeline_id"] != plan["planned_timeline_id"] or sealed["receipt"]["stream"] != header:
+            raise ValueError("Changed stream between planning and import")
+        path.unlink()
+        events = read_timeline(executable, root, sealed["timeline_id"])
+        samples = [e for e in events if e["source"] == adapter]
+        if len(events) != 164 or len(samples) != 100:
+            raise ValueError("Incorrect merged event count")
+        for n, row in enumerate(samples, 1):
+            if (row["sequence"] != str(n) or row["locator"]["line"] != n + 1 or row["qpc"] != tick
+                    or row["instance"] != "unknown" or row["tid"] != (7 if n % 2 else 8)):
+                raise ValueError("Bad event metadata or pagination order")
+        projection = [{k: v for k, v in row.items() if k not in ("source", "locator")} for row in samples]
+        if expected is not None and projection != expected:
+            raise ValueError("Adapters disagree on equivalent metadata")
+        expected = projection
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("package", type=Path, help="extracted Windows package directory")
@@ -68,8 +109,9 @@ def main():
     args = parser.parse_args()
     package = args.package.resolve(strict=True)
     executable = (package / "tracescalpel.exe").resolve(strict=True)
-    if not (package / "docs" / "RUNTIME-TIMELINE.md").is_file():
-        raise ValueError("Package is missing docs/RUNTIME-TIMELINE.md")
+    for name in ("RUNTIME-TIMELINE", "RUNTIME-EVENT", "RUNTIME-EVENT-RESEARCH", "LIGHTWEIGHT-TIMELINES"):
+        if not (package / "docs" / f"{name}.md").is_file():
+            raise ValueError(f"Package is missing docs/{name}.md")
 
     with tempfile.TemporaryDirectory(prefix="tracescalpel-runtime-") as temporary:
         root = Path(temporary)
@@ -163,11 +205,12 @@ def main():
             raise ValueError("Invalid timeline ID")
         if b"sentinel.dll" in (root / legacy_id / "timeline.jsonl").read_bytes():
             raise ValueError("Legacy derived timeline retained a raw module name")
+        check_streams(package, executable, root, manifest, tick)
         if call(executable, root, "camera.verify_capture", {"capture_id": capture_id}) != manifest:
             raise ValueError("Original sealed capture did not verify unchanged")
         if args.require_ordinary and any(TOKENS):
             raise ValueError(f"Expected ordinary processes; token_elevated values: {TOKENS}")
-        print(f"Verified 64 owned ETW markers, two QPC rows and one estimated UTC row across {len(TOKENS)} processes. Elevated processes {sum(TOKENS)}.")
+        print(f"Verified 64 owned ETW markers, two QPC rows, one UTC estimate and two 100-row event streams across {len(TOKENS)} processes. Elevated processes {sum(TOKENS)}.")
 
 
 if __name__ == "__main__":

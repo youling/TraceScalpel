@@ -84,6 +84,15 @@ fn runtime_event(e: &Entry, header: &Header) -> Value {
         "instance":instance,"relative_ms":e.timing.relative_ms.map(|v|v.0.to_string()),
         "event_id":e.timing.event_id,
         "locator":{"sha256":header.input_sha256,"line":e.line}});
+    if let Some(stream) = &header.stream {
+        value["kind"] = json!("runtime_event");
+        value["source_id"] = json!(stream.source_id);
+        value["producer"] = json!(stream.source);
+        value["tid"] = json!(e.tid);
+        value["process_id"] = json!(stream.pid);
+        value["creation_filetime"] = json!(stream.target_creation_filetime);
+        value["sequence_scope"] = json!("stream");
+    }
     if let Some(d) = &e.diagnostic {
         value["kind"] = json!(d.category);
         value["epoch_ms"] = json!(d.epoch_ms.map(|v| v.to_string()));
@@ -164,7 +173,8 @@ fn page(
             }
             unplaced = pos as usize + 1;
         } else if c.runtime {
-            if pos == 0 || pos as usize > index.header.coverage.rows {
+            let offset = usize::from(index.header.stream.is_some());
+            if pos as usize <= offset || pos as usize > index.header.coverage.rows + offset {
                 return Err(input_error("invalid runtime position"));
             }
             after = Some((q, i64::MAX));

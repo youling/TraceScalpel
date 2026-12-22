@@ -5,8 +5,10 @@ mod clock;
 mod observation;
 pub(super) use observation::conflict;
 use observation::{Diagnostics, Observation};
+mod frida;
 mod legacy;
 mod query;
+mod stream;
 
 use super::{
     MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES, Manifest, Source, TargetReceipt, capture_path,
@@ -84,6 +86,8 @@ struct Header {
     calibration: Option<clock::Report>,
     #[serde(skip_serializing_if = "Option::is_none")]
     diagnostics: Option<Diagnostics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<stream::Stream>,
 }
 
 #[derive(Deserialize, Serialize, Default)]
@@ -118,6 +122,8 @@ struct Entry {
     placement: Placement,
     instance_matched: bool,
     timing: Timing,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tid: Option<std::num::NonZeroU32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     diagnostic: Option<Box<Observation>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -213,6 +219,9 @@ fn read_input(request: &Import, base: &Base) -> io::Result<(Header, Vec<Entry>)>
     let mut input_bytes = 0;
     let mut bytes = Vec::new();
     let mut prev = None;
+    let has_header = adapter.has_header();
+    let mut stream = None;
+    let mut stream_instance = None;
     loop {
         use io::Read;
         bytes.clear();
@@ -230,17 +239,32 @@ fn read_input(request: &Import, base: &Base) -> io::Result<(Header, Vec<Entry>)>
             return Err(input_error("runtime input exceeds budget"));
         }
         hash.update(&bytes);
-        let line = entries.len() + 1;
+        let line = entries.len() + 1 + usize::from(stream.is_some());
         let data = if line == 1 {
             bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes)
         } else {
             &bytes
         };
-        let (timing, diagnostic) = adapter.decode(data, line)?;
+        if has_header && line == 1 {
+            let meta = stream::Stream::parse(data, request.clock.as_ref())?;
+            stream_instance = base.target.as_ref().map(|receipt| {
+                receipt
+                    .selectors
+                    .contains_instance(meta.pid.get(), meta.target_creation_filetime.0)
+            });
+            stream = Some(meta);
+            continue;
+        }
+        let adapter::Decoded {
+            timing,
+            diagnostic,
+            tid,
+        } = adapter.decode(data, line)?;
         if let Some(last) = prev {
             let Some(delta) = timing.seq.0.checked_sub(last).filter(|d| *d > 0) else {
-                return Err(input_error(
-                    "sequence must strictly increase within one input",
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("sequence must strictly increase on line {line}"),
                 ));
             };
             coverage.sequence_gaps += delta - 1;
@@ -250,7 +274,7 @@ fn read_input(request: &Import, base: &Base) -> io::Result<(Header, Vec<Entry>)>
             (Some(receipt), Some(pid), Some(created)) => {
                 Some(receipt.selectors.contains_instance(pid, created.0))
             }
-            _ => None,
+            _ => stream_instance,
         };
         if instance.is_none() {
             coverage.unknown_instance += 1;
@@ -299,9 +323,14 @@ fn read_input(request: &Import, base: &Base) -> io::Result<(Header, Vec<Entry>)>
             placement,
             instance_matched: instance == Some(true),
             timing,
+            tid,
             diagnostic,
             estimate,
         });
+    }
+    // An explicit zero-row header can report source loss. An empty file cannot.
+    if has_header && stream.is_none() {
+        return Err(input_error("missing runtime stream header on line 1"));
     }
     let input_sha256 = format!("{:x}", hash.finalize());
     if request
@@ -345,7 +374,12 @@ fn read_input(request: &Import, base: &Base) -> io::Result<(Header, Vec<Entry>)>
             input_bytes,
             adapter: request.adapter.clone(),
             clock: request.clock.clone(),
-            reported_drops: request.reported_drops,
+            reported_drops: stream
+                .as_ref()
+                .and_then(|s| s.events_dropped)
+                .map(|n| n.0)
+                .or(request.reported_drops),
+            stream,
             coverage,
             calibration: adapter.calibration.map(|c| c.report()),
             diagnostics: adapter.diagnostics,

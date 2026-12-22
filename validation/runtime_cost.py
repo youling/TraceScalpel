@@ -346,7 +346,8 @@ def benchmark(args, folder, fixture, executables, memory):
             verified, _ = call(exe, root, "camera.verify_capture", {"capture_id": fixture.name})
             require_fields(verified, manifest)
             shutil.rmtree(root)
-    require_fields(builds["baseline"], {"version": "0.4.0"})
+    if builds["baseline"]["version"] not in ("0.4.0", "0.5.0"):
+        raise ValueError("Expected baseline version 0.4.0 or 0.5.0")
     comparisons = {}
     for operation in OPERATIONS:
         baseline = collections["baseline"][operation]

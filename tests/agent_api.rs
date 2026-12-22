@@ -823,3 +823,330 @@ fn runtime_diagnostic_compatibility_and_window_replay() {
     fs::write(&input, r#"{"seq":1,"qpc":1}"#).unwrap();
     assert_eq!(client.call(plan, qpc)["error"]["code"], -32602);
 }
+
+const RUNTIME_EVENT_ADAPTERS: [&str; 2] = ["runtime.events.v1", "frida.events.v1"];
+
+fn runtime_event_stream(manifest: &Value) -> Value {
+    json!({
+        "schema": "trace_scalpel.runtime_event.v1",
+        "source": "demo",
+        "source_id": "run-1",
+        "clock_domain": manifest["qpc_clock_domain"],
+        "frequency_hz": manifest["frequency_hz"],
+        "pid": 777,
+        "target_creation_filetime": "133456789012345678",
+        "events_dropped": "0",
+        "samples_dropped": "2",
+        "count": "100",
+        "sample_count": "30",
+        "rate_limited": true
+    })
+}
+
+fn runtime_event_request(parent: &Value, adapter: &str, input: &str) -> Value {
+    json!({
+        "capture_id": parent["capture_id"],
+        "adapter": adapter,
+        "input_id": input,
+        "clock": {
+            "domain": parent["qpc_clock_domain"],
+            "frequency_hz": parent["frequency_hz"],
+            "same_boot": true
+        }
+    })
+}
+
+fn runtime_event_wire_row(adapter: &str, row: Value) -> Value {
+    if adapter == "frida.events.v1" {
+        json!({"type":"send","payload":row})
+    } else {
+        row
+    }
+}
+
+#[test]
+fn runtime_event_streams_reopen_and_page_after_qpc_reordering() {
+    let scratch = Scratch::new();
+    let mut recorder = EvidenceClient::start(&scratch);
+    let parent = recorder.ok(
+        "camera.record_fixture",
+        json!({"backend":"segments","source":"etw_owned"}),
+    );
+    let first = recorder.ok(
+        "camera.query_events",
+        json!({"capture_id":parent["capture_id"],"limit":1}),
+    );
+    let tie_tick = decimal(&first["events"][0]["qpc"]);
+    let first_tick = if tie_tick > decimal(&parent["qpc_start"]) {
+        tie_tick - 1
+    } else {
+        tie_tick
+    };
+    let tie_tick = if first_tick == tie_tick {
+        first_tick + 1
+    } else {
+        tie_tick
+    };
+    assert!(tie_tick < decimal(&parent["qpc_end"]));
+
+    let header = runtime_event_stream(&parent);
+    let mut timelines = Vec::new();
+    for (index, adapter) in RUNTIME_EVENT_ADAPTERS.into_iter().enumerate() {
+        let input_id = format!("event-stream-{index}");
+        let path = scratch.0.join(format!("runtime-{input_id}.jsonl"));
+        let mut input = fs::File::create(&path).unwrap();
+        writeln!(input, "{header}").unwrap();
+        for sequence in 1..=100 {
+            let tick = if sequence == 100 {
+                first_tick
+            } else {
+                tie_tick
+            };
+            let row = json!({
+                "seq": sequence.to_string(),
+                "qpc": tick.to_string(),
+                "tid": 7 + sequence % 2,
+                "event_id": 9
+            });
+            writeln!(input, "{}", runtime_event_wire_row(adapter, row)).unwrap();
+        }
+        drop(input);
+
+        let mut request = runtime_event_request(&parent, adapter, &input_id);
+        let preview = recorder.ok("camera.plan_runtime_import", request.clone());
+        let id = preview["planned_timeline_id"].as_str().unwrap();
+        assert!(!scratch.0.join(id).exists());
+        let receipt = &preview["receipt"];
+        assert_eq!(receipt["coverage"]["rows"], 100);
+        assert_eq!(receipt["coverage"]["placed"], 100);
+        assert_eq!(receipt["coverage"]["unknown_instance"], 100);
+        for key in ["schema", "source", "source_id", "clock_domain", "pid"] {
+            assert_eq!(receipt["stream"][key], header[key], "{adapter} {key}");
+        }
+        let coverage = &preview["source_coverage"];
+        assert_eq!(coverage["state"], "partial");
+        assert_eq!(coverage["counters"]["events_dropped"], 0);
+        assert_eq!(coverage["counters"]["samples_dropped"], 2);
+        assert_eq!(coverage["counters"]["samples_truncated"], 70);
+        assert_eq!(coverage["counters"]["rate_limited"], true);
+        request["expected_sha256"] = receipt["input_sha256"].clone();
+        let sealed = recorder.ok("camera.import_runtime", request.clone());
+        assert_eq!(sealed["timeline_id"], id);
+        assert_eq!(sealed["receipt"]["stream"], receipt["stream"]);
+        assert_eq!(recorder.ok("camera.import_runtime", request), sealed);
+        fs::remove_file(path).unwrap();
+        timelines.push((adapter, sealed));
+    }
+    drop(recorder);
+
+    let mut reader = EvidenceClient::start(&scratch);
+    for (adapter, sealed) in timelines {
+        let mut request = json!({
+            "timeline_id": sealed["timeline_id"],
+            "qpc_start": first_tick.to_string(),
+            "qpc_end": (tie_tick + 1).to_string(),
+            "limit": 128
+        });
+        let bulk = reader.ok("camera.query_timeline", request.clone());
+        assert_eq!(bulk["integrity"], "verified");
+        assert_eq!(bulk["source_coverage"], sealed["source_coverage"]);
+        assert_eq!(bulk["receipt"]["stream"], sealed["receipt"]["stream"]);
+        assert_eq!(bulk["window_coverage"]["runtime_placed_in_window"], 100);
+        assert!(bulk["next_cursor"].is_null());
+
+        let events = bulk["events"].as_array().unwrap();
+        assert!(events.iter().any(|row| row["source"] == "etw_owned"));
+        let runtime: Vec<_> = events
+            .iter()
+            .filter(|row| row["source"] == adapter)
+            .collect();
+        assert_eq!(runtime.len(), 100);
+        for (row, sequence) in runtime.into_iter().zip(std::iter::once(100).chain(1..100)) {
+            let tick = if sequence == 100 {
+                first_tick
+            } else {
+                tie_tick
+            };
+            assert_eq!(row["qpc"], tick.to_string());
+            assert_eq!(row["sequence"], sequence.to_string());
+            assert_eq!(row["source_id"], "run-1");
+            assert_eq!(row["process_id"], 777);
+            assert_eq!(row["tid"], 7 + sequence % 2);
+            assert_eq!(row["creation_filetime"], "133456789012345678");
+            assert_eq!(row["event_id"], 9);
+            assert_eq!(row["instance"], "unknown");
+            assert_eq!(row["locator"]["line"], sequence + 1);
+            assert_eq!(row["locator"]["sha256"], sealed["receipt"]["input_sha256"]);
+        }
+
+        request["limit"] = json!(1);
+        for (index, expected) in events.iter().enumerate() {
+            let page = reader.ok("camera.query_timeline", request.clone());
+            assert_eq!(
+                &page["events"].as_array().unwrap()[..],
+                std::slice::from_ref(expected)
+            );
+            let cursor = &page["next_cursor"];
+            assert_eq!(cursor.is_null(), index + 1 == events.len());
+            assert_ne!(*cursor, request["cursor"], "{adapter} page {index}");
+            request["cursor"] = cursor.clone();
+        }
+    }
+}
+
+#[test]
+fn runtime_event_streams_require_strict_data_and_explicit_clock_attestation() {
+    let scratch = Scratch::new();
+    let mut client = EvidenceClient::start(&scratch);
+    let parent = client.ok(
+        "camera.record_fixture",
+        json!({"backend":"segments","source":"etw_owned"}),
+    );
+    let header = runtime_event_stream(&parent);
+    let event = json!({"seq":"1","qpc":parent["qpc_start"],"tid":7,"event_id":9});
+    let mut second = event.clone();
+    second["seq"] = json!("2");
+
+    for adapter in RUNTIME_EVENT_ADAPTERS {
+        let id = "strict-events";
+        let path = scratch.0.join(format!("runtime-{id}.jsonl"));
+        let request = runtime_event_request(&parent, adapter, id);
+        let wire = runtime_event_wire_row(adapter, event.clone());
+        let next_wire = runtime_event_wire_row(adapter, second.clone());
+        let mut schema = header.clone();
+        schema["schema"] = json!("trace_scalpel.runtime_event.v2");
+        let mut pid = header.clone();
+        pid["pid"] = json!("invalid");
+        let mut domain = header.clone();
+        domain["clock_domain"] = json!("another-clock");
+        let mut frequency = header.clone();
+        frequency["frequency_hz"] = json!((decimal(&header["frequency_hz"]) + 1).to_string());
+        let mut missing_tid = event.clone();
+        missing_tid.as_object_mut().unwrap().remove("tid");
+        let mut bad_qpc = event.clone();
+        bad_qpc["qpc"] = json!("-1");
+        let mut payload = event.clone();
+        payload["data"] = json!("DO_NOT_ECHO_RUNTIME_PAYLOAD");
+        let wrong_wire = if adapter == "frida.events.v1" {
+            event.clone()
+        } else {
+            json!({"type":"send","payload":event})
+        };
+
+        let cases = [
+            ("wrong schema", format!("{schema}\n{wire}\n")),
+            ("wrong envelope", format!("{header}\n{wrong_wire}\n")),
+            ("invalid process metadata", format!("{pid}\n{wire}\n")),
+            (
+                "missing thread metadata",
+                format!(
+                    "{header}\n{}\n",
+                    runtime_event_wire_row(adapter, missing_tid)
+                ),
+            ),
+            (
+                "invalid QPC",
+                format!("{header}\n{}\n", runtime_event_wire_row(adapter, bad_qpc)),
+            ),
+            ("duplicate sequence", format!("{header}\n{wire}\n{wire}\n")),
+            (
+                "decreasing sequence",
+                format!("{header}\n{next_wire}\n{wire}\n"),
+            ),
+            (
+                "extraneous payload",
+                format!("{header}\n{}\n", runtime_event_wire_row(adapter, payload)),
+            ),
+            ("clock domain mismatch", format!("{domain}\n{wire}\n")),
+            ("clock frequency mismatch", format!("{frequency}\n{wire}\n")),
+        ];
+        for (case, input) in cases {
+            fs::write(&path, &input).unwrap();
+            for method in ["camera.plan_runtime_import", "camera.import_runtime"] {
+                let reply = client.call(method, request.clone());
+                assert_eq!(
+                    reply["error"]["code"], -32602,
+                    "{adapter} {method} {case}: {reply}"
+                );
+                assert!(!reply.to_string().contains("DO_NOT_ECHO_RUNTIME_PAYLOAD"));
+            }
+            assert_eq!(fs::read_to_string(&path).unwrap(), input);
+        }
+
+        fs::write(&path, format!("{header}\n{wire}\n")).unwrap();
+        let mut disallowed = request.clone();
+        disallowed["reported_drops"] = json!(0);
+        assert_eq!(
+            client.call("camera.plan_runtime_import", disallowed)["error"]["code"],
+            -32602
+        );
+        let mut unbound = request;
+        unbound.as_object_mut().unwrap().remove("clock");
+        let sealed = client.ok("camera.import_runtime", unbound);
+        assert_eq!(sealed["receipt"]["coverage"]["placed"], 0);
+        assert_eq!(sealed["receipt"]["coverage"]["clock_unaligned"], 1);
+        let unplaced = client.ok(
+            "camera.query_timeline",
+            json!({"timeline_id":sealed["timeline_id"],"view":"unplaced"}),
+        );
+        assert_eq!(unplaced["events"].as_array().unwrap().len(), 1);
+        let row = &unplaced["events"][0];
+        assert_eq!(row["source"], adapter);
+        assert_eq!(row["qpc"], event["qpc"]);
+        assert_eq!(row["placement"], "clock_unaligned");
+        assert_eq!(row["instance"], "unknown");
+    }
+}
+
+#[test]
+fn runtime_event_stream_empty_and_wide_counters() {
+    let scratch = Scratch::new();
+    let mut client = EvidenceClient::start(&scratch);
+    let parent = client.ok(
+        "camera.record_fixture",
+        json!({"backend":"segments","source":"etw_owned"}),
+    );
+    let mut header = runtime_event_stream(&parent);
+    header["events_dropped"] = json!("3");
+    let start = &parent["qpc_start"];
+    let path = scratch.0.join("runtime-empty.jsonl");
+    for adapter in RUNTIME_EVENT_ADAPTERS {
+        let req = runtime_event_request(&parent, adapter, "empty");
+        fs::write(&path, "").unwrap();
+        let err = client.call("camera.plan_runtime_import", req.clone());
+        assert_eq!(err["error"]["code"], -32602);
+        fs::write(&path, format!("{header}\n")).unwrap();
+        let imported = client.ok("camera.import_runtime", req.clone());
+        let replay = client.ok(
+            "camera.query_timeline",
+            json!({"timeline_id":imported["timeline_id"],"view":"unplaced"}),
+        );
+        assert_eq!(replay["events"], json!([]));
+        assert_eq!(replay["receipt"]["coverage"]["rows"], 0);
+        assert_eq!(replay["source_coverage"]["counters"]["events_dropped"], 3);
+        assert_eq!(replay["source_coverage"]["state"], "partial");
+        let wire = |seq: &str| {
+            runtime_event_wire_row(adapter, json!({"seq":seq,"qpc":start,"tid":1,"event_id":0}))
+        };
+        fs::write(
+            &path,
+            format!(
+                "{header}\n{}\n{}\n",
+                wire("1"),
+                wire("18446744073709551615")
+            ),
+        )
+        .unwrap();
+        let result = client.ok("camera.plan_runtime_import", req.clone());
+        assert_eq!(
+            result["source_coverage"]["counters"]["sequence_gaps_decimal"],
+            "18446744073709551613"
+        );
+        let mut conflict = req;
+        conflict["reported_drops"] = json!(0);
+        assert_eq!(
+            client.call("camera.plan_runtime_import", conflict)["error"]["code"],
+            -32602
+        );
+    }
+}
