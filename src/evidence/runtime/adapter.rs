@@ -10,7 +10,7 @@ use super::{
 };
 use std::num::NonZeroU32;
 
-type EventDecoder = fn(&[u8]) -> Option<(Timing, NonZeroU32)>;
+pub(super) type EventDecoder = fn(&[u8]) -> Option<stream::Event>;
 #[derive(Clone, Copy)]
 enum Decoder {
     Timing,
@@ -53,6 +53,13 @@ pub(super) const REGISTRY: &[RuntimeProbeAdapter] = &[
 ];
 
 impl RuntimeProbeAdapter {
+    pub fn event_decoder(&self) -> Option<EventDecoder> {
+        match self.decode {
+            Decoder::Events(_, parse) => Some(parse),
+            _ => None,
+        }
+    }
+
     pub fn contract(&self) -> Value {
         let wall_time = matches!(self.decode, Decoder::Diagnostics);
         let mut info = json!({"id":self.id,"role":"observation","format":"jsonl","version":1,
@@ -80,10 +87,7 @@ pub(super) struct Bound {
     pub diagnostics: Option<Diagnostics>,
 }
 pub(super) fn bind(request: &Import, base: &Manifest) -> io::Result<Bound> {
-    let plugin = REGISTRY
-        .iter()
-        .find(|p| p.id == request.adapter)
-        .ok_or_else(|| input_error("unknown runtime adapter"))?;
+    let plugin = lookup(&request.adapter)?;
     let mut bound = Bound {
         decode: plugin.decode,
         tolerance: 0,
@@ -123,17 +127,34 @@ pub(super) fn bind(request: &Import, base: &Manifest) -> io::Result<Bound> {
     }
     Ok(bound)
 }
+pub(super) fn lookup(id: &str) -> io::Result<&'static RuntimeProbeAdapter> {
+    REGISTRY
+        .iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| input_error("unknown runtime adapter"))
+}
+
+pub(super) fn decode_event(
+    parse: EventDecoder,
+    data: &[u8],
+    line: usize,
+) -> io::Result<stream::Event> {
+    parse(data).ok_or_else(|| invalid_metadata(line))
+}
+
+fn invalid_metadata(line: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("invalid timing metadata on line {line}"),
+    )
+}
+
 impl Bound {
     pub fn has_header(&self) -> bool {
         matches!(self.decode, Decoder::Events(..))
     }
     pub fn decode(&self, data: &[u8], line: usize) -> io::Result<Decoded> {
-        let invalid = || {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("invalid timing metadata on line {line}"),
-            )
-        };
+        let invalid = || invalid_metadata(line);
         match self.decode {
             Decoder::Timing => Ok(Decoded {
                 timing: frida_timing(data).map_err(|_| invalid())?,
@@ -159,7 +180,7 @@ impl Bound {
                 })
             }
             Decoder::Events(_, parse) => {
-                let (timing, tid) = parse(data).ok_or_else(invalid)?;
+                let (timing, tid) = decode_event(parse, data, line)?.project();
                 Ok(Decoded {
                     timing,
                     diagnostic: None,

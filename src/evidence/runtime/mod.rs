@@ -8,6 +8,7 @@ use observation::{Diagnostics, Observation};
 mod frida;
 mod legacy;
 mod query;
+pub(crate) mod source;
 mod stream;
 
 use super::{
@@ -172,14 +173,20 @@ impl Base {
             let r: Value = serde_json::from_slice(&bytes)?;
             (
                 Some(serde_json::from_slice(&bytes)?),
-                Some(json!({
-                    "row_scope":super::target::ROW_SCOPE,"loss_scope":super::target::LOSS_SCOPE,
-                    "events_lost":r["session"]["stop_stats"]["events_lost"],
-                    "log_buffers_lost":r["session"]["stop_stats"]["log_buffers_lost"],
-                    "realtime_buffers_lost":r["session"]["stop_stats"]["realtime_buffers_lost"],
-                    "row_budget_dropped":r["counts"]["row_budget_dropped"],
-                    "byte_budget_dropped":r["counts"]["byte_budget_dropped"]
-                })),
+                Some({
+                    let mut coverage = json!({
+                        "row_scope":super::target::ROW_SCOPE,"loss_scope":super::target::LOSS_SCOPE,
+                        "events_lost":r["session"]["stop_stats"]["events_lost"],
+                        "log_buffers_lost":r["session"]["stop_stats"]["log_buffers_lost"],
+                        "realtime_buffers_lost":r["session"]["stop_stats"]["realtime_buffers_lost"],
+                        "row_budget_dropped":r["counts"]["row_budget_dropped"],
+                        "byte_budget_dropped":r["counts"]["byte_budget_dropped"]
+                    });
+                    if let Some(count) = r["counts"].get("queue_dropped") {
+                        coverage["queue_dropped"] = count.clone();
+                    }
+                    coverage
+                }),
             )
         } else {
             (None, None)
@@ -194,9 +201,7 @@ impl Base {
     }
 }
 
-fn read_input(request: &Import, base: &Base) -> io::Result<(Header, Vec<Entry>)> {
-    let mut adapter = adapter::bind(request, &base.manifest)?;
-    let name = &request.input_id;
+fn open_input(name: &str, suffix: &str) -> io::Result<std::fs::File> {
     if !(1..=64).contains(&name.len())
         || !name
             .bytes()
@@ -204,14 +209,38 @@ fn read_input(request: &Import, base: &Base) -> io::Result<(Header, Vec<Entry>)>
     {
         return Err(input_error("invalid runtime input ID"));
     }
+    plain_file(
+        &evidence_directory()?.join(format!("runtime-{name}.{suffix}")),
+        MAX_INPUT,
+    )
+}
+
+fn sequence_gap(prev: &mut Option<u64>, seq: u64, line: usize) -> io::Result<u64> {
+    let gap = if let Some(last) = *prev {
+        seq.checked_sub(last)
+            .filter(|delta| *delta > 0)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("sequence must strictly increase on line {line}"),
+                )
+            })?
+            - 1
+    } else {
+        0
+    };
+    *prev = Some(seq);
+    Ok(gap)
+}
+
+fn read_input(request: &Import, base: &Base) -> io::Result<(Header, Vec<Entry>)> {
+    let mut adapter = adapter::bind(request, &base.manifest)?;
+    let name = &request.input_id;
     let clock_state = adapter.clock_state;
     let aligned = matches!(clock_state, "caller_attested_qpc" | "utc_ms_estimate");
     let window = ticks(&base.manifest.qpc_start)?..ticks(&base.manifest.qpc_end)?;
     let suffix = if request.single_json { "json" } else { "jsonl" };
-    let file = plain_file(
-        &evidence_directory()?.join(format!("runtime-{name}.{suffix}")),
-        MAX_INPUT,
-    )?;
+    let file = open_input(name, suffix)?;
     let mut reader = BufReader::new(file);
     let mut entries = Vec::new();
     let mut coverage = Coverage::default();
@@ -260,16 +289,7 @@ fn read_input(request: &Import, base: &Base) -> io::Result<(Header, Vec<Entry>)>
             diagnostic,
             tid,
         } = adapter.decode(data, line)?;
-        if let Some(last) = prev {
-            let Some(delta) = timing.seq.0.checked_sub(last).filter(|d| *d > 0) else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("sequence must strictly increase on line {line}"),
-                ));
-            };
-            coverage.sequence_gaps += delta - 1;
-        }
-        prev = Some(timing.seq.0);
+        coverage.sequence_gaps += sequence_gap(&mut prev, timing.seq.0, line)?;
         let instance = match (&base.target, timing.pid, timing.creation_filetime) {
             (Some(receipt), Some(pid), Some(created)) => {
                 Some(receipt.selectors.contains_instance(pid, created.0))
@@ -447,7 +467,7 @@ fn prepare(request: Import, persist: bool) -> io::Result<Value> {
     let (id, bytes) = archive::encode(&header, &entries, persist)?;
     result["state"] = json!(if persist { "sealed" } else { "planned" });
     if persist {
-        archive::publish(&id, &bytes)?;
+        archive::TIMELINE.publish(&id, &bytes)?;
         result["timeline_id"] = json!(id);
     } else {
         result["planned_timeline_id"] = json!(id);

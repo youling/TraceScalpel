@@ -1,7 +1,7 @@
-//! One immutable, content-addressed supplement. The parent capture is never modified.
+//! Immutable, content-addressed archives for timelines and independent sources.
 use super::{
     Entry, Header, MAX_ARTIFACT_BYTES, MAX_LINES, MAX_MANIFEST_BYTES, Path, VERSION,
-    evidence_directory, input_error, invalid_data, io, plain_file,
+    evidence_directory, invalid_data, io, plain_file,
 };
 use crate::fixture;
 use sha2::{Digest, Sha256};
@@ -12,7 +12,22 @@ use std::{
 };
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
-const FILE: &str = "timeline.jsonl";
+pub(super) const TIMELINE: Seal = Seal {
+    kind: "timeline",
+    filename: "timeline.jsonl",
+    max_bytes: MAX_ARTIFACT_BYTES,
+};
+pub(super) const SOURCE: Seal = Seal {
+    kind: "source",
+    filename: "source.jsonl",
+    max_bytes: super::MAX_INPUT + MAX_MANIFEST_BYTES + 1,
+};
+
+pub(super) struct Seal {
+    kind: &'static str,
+    filename: &'static str,
+    max_bytes: u64,
+}
 
 // Plan and publish hash identical bytes. Plan retains just one reusable line.
 pub(super) fn encode(
@@ -44,64 +59,79 @@ pub(super) fn encode(
         serde_json::to_writer(&mut line, row)?;
         emit(&mut line)?;
     }
-    Ok((format!("timeline-{:x}", hash.finalize()), bytes))
+    Ok((TIMELINE.id(hash.finalize()), bytes))
 }
 
-pub(super) fn id(bytes: &[u8]) -> String {
-    format!("timeline-{:x}", Sha256::digest(bytes))
-}
+impl Seal {
+    pub fn id(&self, digest: impl std::fmt::LowerHex) -> String {
+        format!("{}-{digest:x}", self.kind)
+    }
 
-fn read(dir: &Path, expected: &str) -> io::Result<Vec<u8>> {
-    let meta = fs::symlink_metadata(dir)?;
-    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(invalid_data("invalid timeline directory"));
-    }
-    let mut bytes = Vec::new();
-    plain_file(&dir.join(FILE), MAX_ARTIFACT_BYTES)?
-        .take(MAX_ARTIFACT_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_ARTIFACT_BYTES || id(&bytes) != expected {
-        return Err(invalid_data("timeline digest mismatch"));
-    }
-    Ok(bytes)
-}
-
-pub(super) fn publish(name: &str, bytes: &[u8]) -> io::Result<()> {
-    let root = evidence_directory()?;
-    let dest = root.join(name);
-    if dest.try_exists()? {
-        return read(&dest, name).map(drop);
-    }
-    let temp = root.join(format!("pending-{}", fixture::new_etw_capture_id()?));
-    fs::create_dir(&temp)?;
-    let file = temp.join(FILE);
-    let result = (|| {
-        let mut w = File::create_new(&file)?;
-        w.write_all(bytes)?;
-        w.sync_all()?;
-        drop(w);
-        match fs::rename(&temp, &dest) {
-            Ok(()) => Ok(()),
-            Err(_) if dest.try_exists()? => read(&dest, name).map(drop),
-            Err(e) => Err(e),
+    fn read(&self, dir: &Path, expected: &str) -> io::Result<Vec<u8>> {
+        let meta = fs::symlink_metadata(dir)?;
+        if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid {} directory", self.kind),
+            ));
         }
-    })();
-    if temp.try_exists().unwrap_or(false) {
-        let _ = fs::remove_file(file);
-        let _ = fs::remove_dir(temp);
+        let mut bytes = Vec::new();
+        plain_file(&dir.join(self.filename), self.max_bytes)?
+            .take(self.max_bytes + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > self.max_bytes || self.id(Sha256::digest(&bytes)) != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} digest mismatch", self.kind),
+            ));
+        }
+        Ok(bytes)
     }
-    result
-}
 
-pub(super) fn open(name: &str) -> io::Result<Vec<u8>> {
-    if !name.strip_prefix("timeline-").is_some_and(|s| {
-        s.len() == 64
-            && s.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    }) {
-        return Err(input_error("invalid timeline ID"));
+    pub fn publish(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        let root = evidence_directory()?;
+        let dest = root.join(name);
+        if dest.try_exists()? {
+            return self.read(&dest, name).map(drop);
+        }
+        let temp = root.join(format!("pending-{}", fixture::new_etw_capture_id()?));
+        fs::create_dir(&temp)?;
+        let file = temp.join(self.filename);
+        let result = (|| {
+            let mut w = File::create_new(&file)?;
+            w.write_all(bytes)?;
+            w.sync_all()?;
+            drop(w);
+            match fs::rename(&temp, &dest) {
+                Ok(()) => Ok(()),
+                Err(_) if dest.try_exists()? => self.read(&dest, name).map(drop),
+                Err(e) => Err(e),
+            }
+        })();
+        if temp.try_exists().unwrap_or(false) {
+            let _ = fs::remove_file(file);
+            let _ = fs::remove_dir(temp);
+        }
+        result
     }
-    read(&evidence_directory()?.join(name), name)
+
+    pub fn open(&self, name: &str) -> io::Result<Vec<u8>> {
+        let valid = name
+            .strip_prefix(self.kind)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|s| {
+                s.len() == 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            });
+        if !valid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid {} ID", self.kind),
+            ));
+        }
+        self.read(&evidence_directory()?.join(name), name)
+    }
 }
 
 pub(super) struct Archive<'a> {

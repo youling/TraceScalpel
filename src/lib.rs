@@ -221,7 +221,8 @@ fn handle(
                     "camera.survey_idle", "camera.record_target", "camera.start_capture", "camera.plan_capture",
                     "camera.capture_status", "camera.mark", "camera.stop_capture",
                     "camera.probe_event_log", "camera.query_event_log", "camera.recheck_event_log",
-                    "camera.plan_runtime_import", "camera.import_runtime", "camera.query_timeline"
+                    "camera.plan_runtime_import", "camera.import_runtime", "camera.query_timeline",
+                    "camera.seal_source", "camera.verify_source", "camera.query_source"
                 ][..] },
                 "storage_backends": if survey_only { &[][..] } else { &["sqlite", "segments", "redb"][..] },
                 "fixture_sources": if survey_only { &[][..] } else { &["fixture_self_report", "etw_owned"][..] },
@@ -230,12 +231,14 @@ fn handle(
                 "max_request_bytes": MAX_LINE_BYTES,
                 "event_log": (!survey_only).then(event_log::catalog),
                 "runtime_import": (!survey_only).then(runtime::catalog),
+                "offline_source": (!survey_only).then(runtime::source::catalog),
                 "system_survey": {"aggregate_only": true, "requires_elevation": true, "maximum_seconds": 120,
                     "file_activity_profiles": ["full", "initiation"], "default_file_activity": "full"},
                 "target_recording": (!survey_only).then(|| json!({
                     "requires_elevation": true,
                     "event_kinds": live_survey::target::event_kind_names(),
                     "modules": live_survey::target::module_catalog(),
+                    "buffering": live_survey::target::buffering_catalog(),
                     "plan_method": "camera.plan_capture",
                     "module_path_selector": "module_path_prefixes",
                     "visibility_measurement_option": "measure_visibility",
@@ -278,9 +281,15 @@ fn handle(
             -32602,
             "Invalid params. Omit params or provide an empty object.",
         ),
-        ("camera.import_runtime" | "camera.plan_runtime_import" | "camera.query_timeline", _)
-            if !respond =>
-        {
+        (
+            "camera.import_runtime"
+            | "camera.plan_runtime_import"
+            | "camera.query_timeline"
+            | "camera.seal_source"
+            | "camera.verify_source"
+            | "camera.query_source",
+            _,
+        ) if !respond => {
             return None;
         }
         ("camera.plan_runtime_import", _) => {
@@ -290,6 +299,15 @@ fn handle(
             evidence_response(id, object.get("params"), runtime::import)
         }
         ("camera.query_timeline", _) => evidence_response(id, object.get("params"), runtime::query),
+        ("camera.seal_source", _) => {
+            evidence_response(id, object.get("params"), runtime::source::seal)
+        }
+        ("camera.verify_source", _) => {
+            evidence_response(id, object.get("params"), runtime::source::verify)
+        }
+        ("camera.query_source", _) => {
+            evidence_response(id, object.get("params"), runtime::source::query)
+        }
         ("camera.record_fixture", _) => {
             evidence_response(id, object.get("params"), evidence::record)
         }

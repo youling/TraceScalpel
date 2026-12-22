@@ -28,6 +28,7 @@ mod validation;
 
 const SCHEMA_VERSION: u32 = 1;
 const MAX_ARTIFACT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_REDB_INDEX_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 32 * 1024;
 const MAX_PAGE_ROWS: usize = 128;
 const ETW_RECEIPT_FILE: &str = "etw-receipt.json";
@@ -293,8 +294,15 @@ fn save_json(path: &Path, value: &impl Serialize, max_bytes: u64) -> io::Result<
 }
 
 fn digest_artifact(dir: &Path, filename: &str) -> io::Result<Artifact> {
-    let file = plain_file(&dir.join(filename), MAX_ARTIFACT_BYTES)?;
-    let mut reader = file.take(MAX_ARTIFACT_BYTES + 1);
+    // The page allocator can extend a 6 MiB payload past 16 MiB with redb's
+    // second index. Only that fixed backend filename gets a larger disk limit.
+    let limit = if filename == Backend::Redb.filename() {
+        MAX_REDB_INDEX_BYTES
+    } else {
+        MAX_ARTIFACT_BYTES
+    };
+    let file = plain_file(&dir.join(filename), limit)?;
+    let mut reader = file.take(limit + 1);
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 16384];
     let mut bytes = 0u64;
@@ -306,7 +314,7 @@ fn digest_artifact(dir: &Path, filename: &str) -> io::Result<Artifact> {
         bytes += n as u64;
         hash.update(&buffer[..n]);
     }
-    if bytes > MAX_ARTIFACT_BYTES {
+    if bytes > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "evidence artifact grew beyond its size limit",
@@ -320,7 +328,7 @@ fn digest_artifact(dir: &Path, filename: &str) -> io::Result<Artifact> {
 }
 
 struct Collected {
-    rows: Vec<Row>,
+    rows: target::Batches,
     frequency_hz: String,
     utc_anchors: Vec<Clock>,
     coverage_qpc: (i64, i64),
@@ -347,7 +355,7 @@ fn prepare_capture(
                 dir,
                 source,
                 Collected {
-                    rows,
+                    rows: rows.into(),
                     frequency_hz: capture.clock().frequency_hz.clone(),
                     utc_anchors: vec![capture.clock().clone()],
                     coverage_qpc,
@@ -399,7 +407,7 @@ fn prepare_capture(
                 dir,
                 source,
                 Collected {
-                    rows,
+                    rows: rows.into(),
                     frequency_hz: trace.qpc_frequency_hz.to_string(),
                     utc_anchors: vec![before, after],
                     coverage_qpc: (start, end),
@@ -432,38 +440,65 @@ pub fn record_target(request: TargetRecordRequest) -> io::Result<Value> {
     seal_target_capture(&root, request.backend, captured)
 }
 
-fn write_target_metadata(path: &Path, rows: &[Row], coverage_qpc: (i64, i64)) -> io::Result<()> {
-    let (start, end) = coverage_qpc;
-    if start >= end {
-        return Err(invalid_data("invalid target capture interval"));
+#[derive(Serialize)]
+struct TargetLine<'a> {
+    sequence: String,
+    qpc: String,
+    process_id: u32,
+    kind: &'a str,
+    provenance: &'static str,
+    details: &'a serde_json::value::RawValue,
+}
+
+struct MetadataWriter {
+    writer: BufWriter<File>,
+    remaining: u64,
+    buffer: Vec<u8>,
+}
+
+impl MetadataWriter {
+    fn create(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            writer: BufWriter::new(File::create_new(path)?),
+            remaining: MAX_ARTIFACT_BYTES,
+            buffer: Vec::new(),
+        })
     }
-    let mut writer = BufWriter::new(File::create_new(path)?);
-    let mut remaining = MAX_ARTIFACT_BYTES;
-    for row in rows {
-        if row.sequence < 0 || !(start..end).contains(&row.qpc) {
-            return Err(invalid_data(
-                "target row is outside the capture interval or sequence domain",
-            ));
+
+    fn append(&mut self, rows: &[Row], (start, end): (i64, i64)) -> io::Result<()> {
+        for row in rows {
+            if row.sequence < 0 || !(start..end).contains(&row.qpc) {
+                return Err(invalid_data(
+                    "target row is outside the capture interval or sequence domain",
+                ));
+            }
+            if row.data.len() as u64 > self.remaining {
+                return Err(invalid_data("evidence artifact exceeds its size limit"));
+            }
+            let line = TargetLine {
+                sequence: row.sequence.to_string(),
+                qpc: row.qpc.to_string(),
+                process_id: row.process_id,
+                kind: &row.kind,
+                provenance: TARGET_METADATA_PROVENANCE,
+                details: serde_json::from_slice(&row.data)?,
+            };
+            self.buffer.clear();
+            serde_json::to_writer(&mut self.buffer, &line)?;
+            self.buffer.push(b'\n');
+            self.remaining = self
+                .remaining
+                .checked_sub(self.buffer.len() as u64)
+                .ok_or_else(|| invalid_data("evidence artifact exceeds its size limit"))?;
+            self.writer.write_all(&self.buffer)?;
         }
-        if row.data.len() as u64 > remaining {
-            return Err(invalid_data("evidence artifact exceeds its size limit"));
-        }
-        let details: Value = serde_json::from_slice(&row.data)?;
-        write_json_line(
-            &mut writer,
-            &json!({
-                "sequence": row.sequence.to_string(),
-                "qpc": row.qpc.to_string(),
-                "process_id": row.process_id,
-                "kind": row.kind,
-                "provenance": TARGET_METADATA_PROVENANCE,
-                "details": details,
-            }),
-            &mut remaining,
-        )?;
+        Ok(())
     }
-    writer.flush()?;
-    writer.get_ref().sync_all()
+
+    fn finish(mut self) -> io::Result<()> {
+        self.writer.flush()?;
+        self.writer.get_ref().sync_all()
+    }
 }
 
 pub(crate) fn seal_target_capture(
@@ -476,11 +511,9 @@ pub(crate) fn seal_target_capture(
     let dir = root.join(&capture_id);
     fs::create_dir(&dir)?;
     let result = (|| {
-        write_target_metadata(
-            &dir.join(source.filename()),
-            &captured.rows,
-            captured.coverage_qpc,
-        )?;
+        if captured.coverage_qpc.0 >= captured.coverage_qpc.1 {
+            return Err(invalid_data("invalid target capture interval"));
+        }
         save_json(
             &dir.join(ETW_RECEIPT_FILE),
             &captured.receipt,
@@ -523,13 +556,27 @@ fn seal_capture(
     capture_id: String,
     source: Source,
     backend: Backend,
-    collected: Collected,
+    mut collected: Collected,
 ) -> io::Result<Value> {
     let index_file = backend.filename();
     let index_path = dir.join(index_file);
     let mut store = backend.create(&index_path)?;
-    for batch in collected.rows.chunks(MAX_PAGE_ROWS) {
+    let mut metadata = if matches!(source, Source::EtwTarget) {
+        Some(MetadataWriter::create(&dir.join(source.filename()))?)
+    } else {
+        None
+    };
+    let mut rows = 0;
+    collected.rows.visit(|batch| {
+        if let Some(writer) = &mut metadata {
+            writer.append(batch, collected.coverage_qpc)?;
+        }
         store.append(batch)?;
+        rows += batch.len();
+        Ok(())
+    })?;
+    if let Some(writer) = metadata {
+        writer.finish()?;
     }
     store.seal()?;
     backend.validate_sealed(&index_path)?;
@@ -556,7 +603,7 @@ fn seal_capture(
         qpc_end: collected.coverage_qpc.1.to_string(),
         coverage_complete: collected.coverage_complete,
         native_loss: collected.native_loss,
-        rows: collected.rows.len(),
+        rows,
         raw,
         index,
         etw_receipt,

@@ -7,6 +7,12 @@ See the [Windows release and verification guide](docs/WINDOWS-DISTRIBUTION.md) f
 
 ## Windows prototype
 
+Use [bounded filtering](docs/FILTERING.md) for in-memory capture or opt into
+`capture.buffering = "segmented"` for larger short windows. To verify and page
+an existing v1 event stream without an ETW session, see
+[standalone offline sources](docs/OFFLINE-SOURCE.md).
+
+
 TraceScalpel is API First. Agent clients call its headless JSON-RPC interface.
 The [Agent API contract](docs/AGENT-API.md) covers discovery, compatible artifacts
 and invocation on a managed node.

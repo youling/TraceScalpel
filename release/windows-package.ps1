@@ -39,7 +39,7 @@ try {
     foreach ($file in @('LICENSE', 'Cargo.lock', 'rust-toolchain.toml')) {
         Copy-Item -LiteralPath $file -Destination $stage
     }
-    foreach ($file in @('AGENT-API.md', 'WINDOWS-MVP.md', 'WINDOWS-DISTRIBUTION.md', 'MODULE-ANCHOR.md', 'OBSERVATION-RESEARCH.md', 'ACTION-HANDOFF.md', 'WINDOWS-EVENT-LOG.md', 'RUNTIME-TIMELINE.md', 'LIGHTWEIGHT-TIMELINES.md', 'RUNTIME-EVENT.md', 'RUNTIME-EVENT-RESEARCH.md', 'PLUGIN-RECONNAISSANCE.md')) {
+    foreach ($file in @('AGENT-API.md', 'WINDOWS-MVP.md', 'WINDOWS-DISTRIBUTION.md', 'MODULE-ANCHOR.md', 'OBSERVATION-RESEARCH.md', 'ACTION-HANDOFF.md', 'WINDOWS-EVENT-LOG.md', 'RUNTIME-TIMELINE.md', 'LIGHTWEIGHT-TIMELINES.md', 'RUNTIME-EVENT.md', 'RUNTIME-EVENT-RESEARCH.md', 'PLUGIN-RECONNAISSANCE.md', 'FILTERING.md', 'OFFLINE-SOURCE.md')) {
         Copy-Item -LiteralPath (Join-Path 'docs' $file) -Destination $documents
     }
     foreach ($asset in @('schemas/runtime-event.v1.schema.json', 'examples/runtime_events.py')) {

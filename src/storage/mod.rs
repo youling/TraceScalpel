@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::{io, path::Path};
 
 use indexed::{RedbStore, SqliteStore};
+pub(crate) use segments::ScratchSegments;
 use segments::SegmentStore;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -102,7 +102,7 @@ fn owned_target_recording() {
     .unwrap();
 
     let mut stimulus = None;
-    let captured = target::capture_with_low_reservation(request, || {
+    let mut captured = target::capture_with_low_reservation(request, || {
         let start = timebase::qpc()?;
         let mut tcp = TcpStream::connect_timeout(&tcp_address, Duration::from_secs(1))?;
         let (mut peer, _) = listener.accept()?;
@@ -138,22 +138,28 @@ fn owned_target_recording() {
         .unwrap();
     assert!(excluded >= 8, "sibling prefix exclusion was not exercised");
     let (mut file, mut tcp, mut udp) = (0, 0, 0);
-    for row in &captured.rows {
-        assert_eq!(row.process_id, pid);
-        let details: Value = serde_json::from_slice(&row.data).unwrap();
-        assert_eq!(details["process_creation_filetime"], creation);
-        if row.kind == "file_open" {
-            assert_eq!(details["open_path"], selected_nt);
-        }
-        if (start..end).contains(&row.qpc) {
-            match row.kind.as_str() {
-                "file_open" => file += 1,
-                "tcp" => tcp += 1,
-                "udp" => udp += 1,
-                _ => panic!("unexpected retained event kind"),
+    captured
+        .rows
+        .visit(|batch| {
+            for row in batch {
+                assert_eq!(row.process_id, pid);
+                let details: Value = serde_json::from_slice(&row.data).unwrap();
+                assert_eq!(details["process_creation_filetime"], creation);
+                if row.kind == "file_open" {
+                    assert_eq!(details["open_path"], selected_nt);
+                }
+                if (start..end).contains(&row.qpc) {
+                    match row.kind.as_str() {
+                        "file_open" => file += 1,
+                        "tcp" => tcp += 1,
+                        "udp" => udp += 1,
+                        _ => panic!("unexpected retained event kind"),
+                    }
+                }
             }
-        }
-    }
+            Ok(())
+        })
+        .unwrap();
     println!(
         "Target recording controls: file_open={file}, tcp={tcp}, udp={udp}, file_path_filtered={excluded}, native loss=0"
     );

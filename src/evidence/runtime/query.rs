@@ -227,7 +227,7 @@ pub(crate) fn query(request: Request) -> io::Result<Value> {
     if !(1..=MAX_PAGE_ROWS).contains(&limit) {
         return Err(input_error("invalid timeline page limit"));
     }
-    let bytes = archive::open(&request.timeline_id)?;
+    let bytes = archive::TIMELINE.open(&request.timeline_id)?;
     let index = Archive::parse(&bytes)?;
     let base = Base::open(&index.header.capture_id)?;
     if base.digest != index.header.manifest_sha256 {

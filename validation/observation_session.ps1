@@ -87,11 +87,13 @@ try {
             seconds = 20
             processes = @(@{pid = $PID; creation_filetime = $filetime.ToString()})
             modules = @(@{id = 'windows.etw.tcp'})
-            max_rows = 512
+            buffering = 'segmented'
+            max_rows = 12288
         }
     }
     $plan = Invoke-Control 'camera.plan_capture' $params
     if ($plan.state -cne 'planned' -or $plan.capture_permission -cne 'elevated' -or
+        $plan.buffering.mode -cne 'segmented' -or $plan.max_rows -ne 12288 -or
         $plan.modules.Count -ne 1 -or $plan.modules[0].id -cne 'windows.etw.tcp') {
         throw 'The requested module did not produce a valid elevated plan.'
     }
@@ -176,6 +178,11 @@ try {
         ConvertFrom-Json
     if ($controlReceipt.session.cleanup -ne 'confirmed' -or
         $controlReceipt.session.complete -ne $true -or
+        $controlReceipt.buffering.mode -cne 'segmented' -or
+        $controlReceipt.counts.queue_dropped -ne 0 -or
+        $controlReceipt.buffering.staged_batches -lt 1 -or
+        $controlReceipt.buffering.staged_rows -ne ($whole.events.Count + $controlReceipt.rows_discarded_after_cutoff) -or
+        @(Get-ChildItem -LiteralPath $root -Filter '*.pending').Count -ne 0 -or
         $controlReceipt.capture_modules.Count -ne 1 -or
         $controlReceipt.capture_modules[0].id -cne 'windows.etw.tcp' -or
         $controlReceipt.capture_modules[0].retained_rows -ne $whole.events.Count -or
@@ -204,6 +211,9 @@ try {
         $separate.events.Count -ne 1 -or $separate.events[0].placement -ne 'wrong_instance' -or
         $import.receipt.coverage.sequence_gaps -ne 1 -or $import.loss_state -ne 'gaps_or_drops') {
         throw 'Expected one matched start, excluded end and separate mismatched process instance.'
+    }
+    if ($import.target_coverage.queue_dropped -ne 0 -or $timeline.target_coverage.queue_dropped -ne 0) {
+        throw 'Lost the staging counter in the timing attachment or independent replay.'
     }
     Write-Host 'Verified owned ETW and synthetic timing with marker range, PID reuse and gap controls.'
 
