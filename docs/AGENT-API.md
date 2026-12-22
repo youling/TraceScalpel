@@ -12,7 +12,7 @@ TraceScalpel 以 API 为采集、核验和查询的主入口。后续 CLI、GUI�
 
 | 操作 | 当前方法 |
 | --- | --- |
-| [离线诊断与 ETW 时间线](RUNTIME-TIMELINE.md) | `camera.plan_runtime_import`、`camera.import_runtime`、`camera.query_timeline` |
+| [离线诊断与 ETW 时间线](RUNTIME-TIMELINE.md) 和 [v1 通用事件流](RUNTIME-EVENT.md) | `camera.plan_runtime_import`、`camera.import_runtime`、`camera.query_timeline` |
 | 发现与自检 | `camera.capabilities`、`camera.run_fixture`、`camera.inspect_storage` |
 | 回查本机安全审计或 Defender | `camera.probe_event_log` 试读单个通道，`camera.query_event_log` 按 UTC 窗口查看事件头，`camera.recheck_event_log` 比较四轮结果。[权限、事件清单和复查方法](WINDOWS-EVENT-LOG.md) |
 | 仅统计 Windows 活动 | `camera.survey_idle`，使用获授权的 Windows 管理员启动 `tracescalpel-capture.exe --survey` |

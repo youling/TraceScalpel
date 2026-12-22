@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/youling/TraceScalpel/v0.6.0/schemas/runtime-event.v1.schema.json",
+  "title": "TraceScalpel offline runtime event JSONL row",
+  "description": "Validate each JSONL line independently. The first line is a streamHeader; subsequent lines are event or envelope rows, consistently using the selected adapter. Runtime must enforce decimal bounds, sample_count <= count, header-first ordering, consistent framing, and strictly increasing sequence numbers. A header alone is valid. Runtime requires unsigned integer tokens for pid, tid and event_id without fractions or exponents. Sample counts are whole-stream totals, not retained event-row counts.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/streamHeader"
+    },
+    {
+      "$ref": "#/$defs/event"
+    },
+    {
+      "$ref": "#/$defs/envelope"
+    }
+  ],
+  "$defs": {
+    "streamHeader": {
+      "type": "object",
+      "properties": {
+        "schema": {
+          "const": "trace_scalpel.runtime_event.v1"
+        },
+        "source": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,64}(?![\\s\\S])"
+        },
+        "source_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,64}(?![\\s\\S])"
+        },
+        "clock_domain": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9:-]{1,110}(?![\\s\\S])"
+        },
+        "frequency_hz": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,10}(?![\\s\\S])",
+          "description": "Positive decimal integer, no leading zeros; runtime must enforce the upper bound 10000000000."
+        },
+        "pid": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "target_creation_filetime": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,19}(?![\\s\\S])",
+          "description": "Positive decimal integer, no leading zeros; runtime must enforce the upper bound 18446744073709551615 (u64::MAX)."
+        },
+        "events_dropped": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,15})(?![\\s\\S])",
+          "description": "Nonnegative decimal integer, no leading zeros; runtime must enforce the upper bound 9007199254740991 (2^53-1). Stream totals are not retained row counts."
+        },
+        "samples_dropped": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,15})(?![\\s\\S])",
+          "description": "Nonnegative decimal integer, no leading zeros; runtime must enforce the upper bound 9007199254740991 (2^53-1). Stream totals are not retained row counts."
+        },
+        "count": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,15})(?![\\s\\S])",
+          "description": "Nonnegative decimal integer, no leading zeros; runtime must enforce the upper bound 9007199254740991 (2^53-1). Stream totals are not retained row counts."
+        },
+        "sample_count": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,15})(?![\\s\\S])",
+          "description": "Nonnegative decimal integer, no leading zeros; runtime must enforce the upper bound 9007199254740991 (2^53-1). Stream totals are not retained row counts."
+        },
+        "rate_limited": {
+          "type": "boolean",
+          "description": "Optional whole-stream indicator."
+        }
+      },
+      "required": [
+        "schema",
+        "source",
+        "source_id",
+        "clock_domain",
+        "frequency_hz",
+        "pid",
+        "target_creation_filetime"
+      ],
+      "dependentRequired": {
+        "sample_count": [
+          "count"
+        ]
+      },
+      "additionalProperties": false,
+      "description": "First line for either adapter. Optional counters and rate_limited describe the whole stream; runtime must enforce sample_count <= count."
+    },
+    "event": {
+      "type": "object",
+      "properties": {
+        "seq": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,19}(?![\\s\\S])",
+          "description": "Positive decimal integer, no leading zeros; runtime must enforce the upper bound 18446744073709551615 (u64::MAX)."
+        },
+        "qpc": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,18})(?![\\s\\S])",
+          "description": "Nonnegative decimal integer, no leading zeros; runtime must enforce the upper bound 9223372036854775807 (i64::MAX)."
+        },
+        "tid": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "event_id": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        }
+      },
+      "required": [
+        "seq",
+        "qpc",
+        "tid",
+        "event_id"
+      ],
+      "additionalProperties": false
+    },
+    "envelope": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "send"
+        },
+        "payload": {
+          "$ref": "#/$defs/event"
+        }
+      },
+      "required": [
+        "type",
+        "payload"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

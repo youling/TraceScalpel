@@ -158,9 +158,23 @@ pub(super) fn source_coverage(header: &super::Header) -> Value {
     let c = &header.coverage;
     let d = header.diagnostics.as_ref();
     let drops = header.reported_drops;
-    let rate_limited = c.rate_limited_rows > 0;
+    let stream = header.stream.as_ref();
+    let rate_limited = stream.map_or(Some(c.rate_limited_rows > 0), |s| s.rate_limited);
+    let sample_drops = stream.and_then(|s| s.samples_dropped).map(|n| n.0);
+    let hits = stream
+        .and_then(|s| s.count)
+        .map(|n| n.0)
+        .or_else(|| d.and_then(|s| s.latest_hits));
+    let reported = stream.and_then(|s| s.sample_count).map(|n| n.0);
+    let truncated = hits
+        .zip(reported)
+        .and_then(|(h, r)| h.checked_sub(r))
+        .or_else(|| d.and_then(|s| s.latest_truncated));
     let mut reasons = Vec::new();
-    if rate_limited {
+    if sample_drops.is_some_and(|n| n > 0) {
+        reasons.push("reported_sample_drops")
+    }
+    if rate_limited == Some(true) {
         reasons.push("rate_limit")
     }
     if c.error_rows > 0 {
@@ -172,24 +186,28 @@ pub(super) fn source_coverage(header: &super::Header) -> Value {
     if drops.is_some_and(|n| n > 0) {
         reasons.push("reported_drops")
     }
-    if d.is_some_and(|s| s.inferred_unretained) {
+    if d.is_some_and(|s| s.inferred_unretained) || truncated.is_some_and(|n| n > 0) {
         reasons.push("inferred_unretained")
     }
     let partial = !reasons.is_empty();
     if drops.is_none() {
         reasons.push("no_counter")
     }
-    if d.is_some_and(|s| s.missing_sample_count > 0) {
+    if d.is_some_and(|s| s.missing_sample_count > 0)
+        || stream.is_some() && hits.is_some() && reported.is_none()
+    {
         reasons.push("missing_sample_count")
     }
-    let hits = d.and_then(|s| s.latest_hits);
-    let truncated = d.and_then(|s| s.latest_truncated);
     let retained = hits.zip(truncated).and_then(|(h, t)| h.checked_sub(t));
-    json!({"state":if partial{"partial"}else{"unknown"},"reasons":reasons,
+    let mut report = json!({"state":if partial{"partial"}else{"unknown"},"reasons":reasons,
         "loss_state":if drops.is_some(){"exact"}else{"unknown"},
-        "counters":{"events_dropped":drops,"samples_dropped":null,"rate_limited":rate_limited,
+        "counters":{"events_dropped":drops,"samples_dropped":sample_drops,"rate_limited":rate_limited,
             "samples_truncated":truncated,"samples_retained":retained,
             "samples_truncated_basis":if truncated.is_some(){"inferred"}else{"unknown"},
             "cumulative_hits":hits,"snapshots":d.map(|s|s.snapshots),
-            "sample_scope":"last_snapshot_in_input_order", "derivation":truncated.map(|_|"sum(count - sample_count)")}})
+            "sample_scope":if stream.is_some(){"stream"}else{"last_snapshot_in_input_order"}, "derivation":truncated.map(|_|if stream.is_some() {"count - sample_count"}else{"sum(count - sample_count)"})}});
+    if stream.is_some() {
+        report["counters"]["sequence_gaps_decimal"] = json!(c.sequence_gaps.to_string());
+    }
+    report
 }
