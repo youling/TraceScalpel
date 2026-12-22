@@ -88,6 +88,40 @@ def replay(reader, root, case, external, ordinary):
                     "window_rpc_response_bytes": report["window_rpc_response_bytes"]}
 
 
+def explain_file_misses(case, misses):
+    """Audit only failed owned controls. Never feed the full scan back into the gate."""
+    capture = case["capture"]
+    meta = capture.manifest["retained_metadata"]
+    raw = read_bounded(capture.client.evidence / capture.id / "source.jsonl", 16 * 1024 * 1024)
+    if hashlib.sha256(raw).hexdigest() != meta["sha256"]:
+        raise ValueError("Retained fixture metadata changed")
+    files = [e for e in map(json.loads, raw.splitlines()) if e["kind"] == "file_open"]
+    radius = capture.frequency * RADII_MS[0] // 1000
+    rows = []
+    for anchor, sample, side in misses[:8]:
+        q = int(anchor["qpc"])
+        start = int(sample[f"{side}_file_enter_qpc"])
+        end = int(sample[f"{side}_file_return_qpc"])
+        named = [e for e in files if leaf(e["details"]["open_path"]) == sample[f"{side}_file_leaf"]]
+        owned = [e for e in named if e["process_id"] == anchor["process_id"]
+                 and e["details"].get("process_creation_filetime") == anchor["details"]["process_creation_filetime"]]
+        threaded = [e for e in owned if e["details"]["issuing_thread_id"] == sample["thread_id"]]
+        ticks = [int(e["qpc"]) for e in threaded if start - 1 <= int(e["qpc"]) <= end + 1]
+        lo, hi = (q - radius, q) if side == "before" else (q, q + radius)
+        inside = [t for t in ticks if lo <= t < hi]
+        reason = ("not_retained" if not named else "instance" if not owned else "thread" if not threaded
+                  else "call_range" if not ticks else "outside_window" if not inside
+                  else "ambiguous" if all(abs(t - q) <= 1 for t in inside) else "query_disagreement")
+        rows.append({"iteration": int(sample["iteration"]), "side": side, "reason": reason,
+                     "call_minus_anchor_ticks": [start - q, end - q],
+                     "match_minus_anchor_ticks": [t - q for t in ticks[:3]]})
+    loss = capture.receipt["session"]["stop_stats"] or {}
+    return {"case": case["condition"], "file_misses": len(misses), "examples": rows,
+            "radius_ticks": radius, "frequency_hz": capture.frequency,
+            "retained": capture.receipt["counts"]["retained"],
+            "loss": {k: loss.get(k) for k in ("events_lost", "log_buffers_lost", "realtime_buffers_lost")}}
+
+
 def verify_truth(case, truth):
     capture, blind = case["capture"], case["blind"]
     indexed = {sample["module_name"]: sample for sample in truth["samples"]}
@@ -98,6 +132,7 @@ def verify_truth(case, truth):
         )
     delays = {"call_to_event": [], "event_to_recorder_visible": [], "call_to_return": [],
               "call_to_handler": [], "event_to_handler": []}
+    file_misses = []
     expected_before, expected_after, post_udp, parallel = 0, 0, 0, 0
     seen = set()
     background_pid = truth.get("background_pid")
@@ -137,6 +172,8 @@ def verify_truth(case, truth):
                     expected_before += 1
                 else:
                     expected_after += 1
+            else:
+                file_misses.append((anchor, sample, side))
         ports = {sample["source_port"], sample["destination_port"]}
         udp_begin = int(sample["after_udp_send_enter_qpc"]) - 1
         udp_end = int(sample["after_udp_receive_return_qpc"]) + 1
@@ -149,6 +186,8 @@ def verify_truth(case, truth):
             e["process_id"] == background_pid for side in observed.values() for e in side["parallel"]
         )
     if min(expected_before, expected_after, post_udp) != len(blind):
+        if file_misses:
+            print(canonical(explain_file_misses(case, file_misses)), file=sys.stderr)
         raise ValueError(f"Independent fixture misses: before={expected_before} after={expected_after} udp={post_udp}")
     if (case["condition"] == "parallel" and parallel == 0) or (case["condition"] == "quiet" and parallel != 0):
         raise ValueError("Parallel activity control did not discriminate the two conditions")
