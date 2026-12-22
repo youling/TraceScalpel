@@ -1,11 +1,11 @@
 //! Saved aggregate diagnostics only. Project a fixed set of scalar values.
 //! No original strings, payloads, names, addresses or per-probe identifiers enter the seal.
 use super::{
-    Manifest,
     adapter::{Decimal, Timing},
-    input_error, io, ticks,
+    input_error, io,
+    observation::{Difference, Observation},
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::BTreeMap;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -30,7 +30,7 @@ struct Counter {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct Raw {
+struct Raw<'a> {
     kind: Option<String>,
     event: Option<String>,
     target_pid: Option<u32>,
@@ -38,7 +38,8 @@ struct Raw {
     target_creation_filetime: Option<Decimal>,
     epoch_ms: Option<u64>,
     t_ms: Option<u64>,
-    sample: Option<Box<serde_json::value::RawValue>>,
+    #[serde(borrow)]
+    sample: Option<&'a serde_json::value::RawValue>,
     pid: Option<u32>,
     at_local: Option<String>,
     elapsed_s: Option<f64>,
@@ -56,32 +57,6 @@ struct Raw {
     sampled_at_local: Option<String>,
     alive: Option<bool>,
     responding: Option<bool>,
-}
-
-#[derive(Serialize, Deserialize, Default)]
-pub(super) struct Observation {
-    pub category: String,
-    pub epoch_ms: Option<u64>,
-    pub bucket_ms: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub elapsed_s: Option<f64>,
-    pub driver_pid: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hit_index: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stats_seq: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cumulative_hits: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub inferred_unretained: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sample_limit: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub alive: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub responding: Option<bool>,
-    pub rate_limited: bool,
-    pub diagnostic_error: bool,
 }
 
 fn wall(s: &str, width: &mut u32) -> io::Result<u64> {
@@ -107,7 +82,11 @@ fn sum(items: impl Iterator<Item = u64>) -> io::Result<u64> {
     })
 }
 
-pub(super) fn decode(bytes: &[u8], line: usize) -> io::Result<(Timing, Option<Observation>)> {
+pub(super) fn decode(
+    bytes: &[u8],
+    line: usize,
+    tolerance: u32,
+) -> io::Result<(Timing, Option<Box<Observation>>)> {
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err(input_error("expected diagnostic object"));
     }
@@ -144,10 +123,14 @@ pub(super) fn decode(bytes: &[u8], line: usize) -> io::Result<(Timing, Option<Ob
             .transpose()
             .map_err(|_| input_error("invalid sample metadata"))?
             .unwrap_or_default();
-        if r.epoch_ms.zip(sample.epoch_ms).is_some_and(|(a, b)| a != b)
-            || r.t_ms.zip(sample.t_ms).is_some_and(|(a, b)| a != b)
-        {
-            return Err(input_error("conflicting event times"));
+        for (field, pair) in [
+            ("epoch_ms", r.epoch_ms.zip(sample.epoch_ms)),
+            ("t_ms", r.t_ms.zip(sample.t_ms)),
+        ] {
+            if let Some((outer, inner)) = pair.filter(|(a, b)| a != b) {
+                let diff = Difference::new(line, field, outer, inner, tolerance)?;
+                o.normalization.push(diff);
+            }
         }
         o.category = match r.event.as_deref() {
             Some("first_hit") => "first_hit",
@@ -236,86 +219,16 @@ pub(super) fn decode(bytes: &[u8], line: usize) -> io::Result<(Timing, Option<Ob
             creation_filetime: r.target_creation_filetime,
             event_id: None,
         },
-        Some(o),
+        Some(Box::new(o)),
     ))
-}
-
-// Anchor interpolation is a display estimate. Never replace an observed QPC or infer causality.
-pub(super) struct Mapping {
-    first_qpc: i128,
-    first_utc: i128,
-    span_qpc: i128,
-    span_utc: i128,
-}
-const UNIX_OFFSET: i128 = 116444736000000000;
-impl Mapping {
-    pub fn new(m: &Manifest) -> Option<Self> {
-        let [first, last] = m.utc_anchors.as_slice() else {
-            return None;
-        };
-        let frequency = i128::from(ticks(&m.frequency_hz).ok()?);
-        let parse = |s: &str| ticks(s).ok().filter(|&n| n >= 0).map(i128::from);
-        let anchor = |c: &crate::timebase::Clock| {
-            let a = &c.utc_calibration;
-            let b = parse(&a.qpc_before)?;
-            let e = parse(&a.qpc_after)?;
-            if e < b
-                || frequency <= 0
-                || frequency > 10_000_000_000
-                || (e - b) * 1000 > frequency
-                || c.frequency_hz != m.frequency_hz
-            {
-                return None;
-            }
-            Some(((b + e) / 2, parse(&a.filetime_100ns_since_1601_utc)?))
-        };
-        let (first_qpc, first_utc) = anchor(first)?;
-        let (end, utc) = anchor(last)?;
-        let (span_qpc, span_utc) = (end - first_qpc, utc - first_utc);
-        // Reject reversed, non-bracketing or visibly discontinuous anchors (>2 ms residual).
-        if span_qpc <= 0
-            || span_utc <= 0
-            || first_qpc > parse(&m.qpc_start)?
-            || end < parse(&m.qpc_end)?
-            || (span_qpc * 10_000_000 - span_utc * frequency).abs() > 20_000 * frequency
-        {
-            return None;
-        }
-        Some(Self {
-            first_qpc,
-            first_utc,
-            span_qpc,
-            span_utc,
-        })
-    }
-    pub fn interval(&self, ms: u64, width: u32) -> (i128, i128) {
-        // Round outwards, including buckets that begin just before the first anchor.
-        let utc = i128::from(ms) * 10_000 + UNIX_OFFSET;
-        let start = (utc - self.first_utc) * self.span_qpc;
-        let end = (utc + i128::from(width) * 10_000 - self.first_utc) * self.span_qpc;
-        (
-            self.first_qpc + start.div_euclid(self.span_utc),
-            self.first_qpc - (-end).div_euclid(self.span_utc),
-        )
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn rounds_time_intervals_outwards() {
-        let map = Mapping {
-            first_qpc: 100,
-            first_utc: UNIX_OFFSET + 5000,
-            span_qpc: 10,
-            span_utc: 30000,
-        };
-        assert_eq!(map.interval(0, 1), (98, 102));
-        assert_eq!(map.interval(1, 1), (101, 105));
-    }
-    #[test]
     fn legacy_units_and_loss() {
+        let decode = |bytes: &[u8], line| super::decode(bytes, line, 0);
         let (_,o)=decode(br#"{"stats_seq":7,"written_at_local":"2026-01-01T12:00:05+08:00","hooks":[{"count":34,"sample_count":30,"disabled":true}],"counts":{"demo":34}}"#,1).unwrap();
         let o = o.unwrap();
         assert_eq!(o.epoch_ms, Some(1767240005000));

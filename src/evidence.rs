@@ -15,6 +15,14 @@ use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 pub(crate) mod runtime;
 
+pub(crate) fn error_data(failure: &io::Error) -> Value {
+    let mut data = runtime::conflict(failure).unwrap_or_else(|| json!({}));
+    data["kind"] = json!(format!("{:?}", failure.kind()));
+    data["os_error"] = json!(failure.raw_os_error());
+    data["detail"] = json!(failure.to_string());
+    data
+}
+
 #[cfg(test)]
 mod validation;
 

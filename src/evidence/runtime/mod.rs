@@ -1,6 +1,10 @@
 //! Offline timing imports are independent of ETW collection and of the original seal.
 mod adapter;
 mod archive;
+mod clock;
+mod observation;
+pub(super) use observation::conflict;
+use observation::{Diagnostics, Observation};
 mod legacy;
 mod query;
 
@@ -19,6 +23,8 @@ use std::{
 };
 
 pub(crate) use query::query;
+const DEFAULT_TOLERANCE: u32 = 5;
+const MAX_TOLERANCE: u32 = 100;
 const VERSION: &str = "trace_scalpel.runtime_timeline.v1";
 const MAX_LINES: usize = 65536;
 const MAX_LINE: usize = 256 * 1024;
@@ -44,6 +50,8 @@ pub(crate) struct Import {
     same_host: bool,
     #[serde(default)]
     single_json: bool,
+    timestamp_tolerance_ms: Option<u32>,
+    anchor_tolerance_ms: Option<u32>,
     expected_sha256: Option<String>,
     reported_drops: Option<u64>,
 }
@@ -72,6 +80,10 @@ struct Header {
     clock: Option<ClockBinding>,
     reported_drops: Option<u64>,
     coverage: Coverage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    calibration: Option<clock::Report>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnostics: Option<Diagnostics>,
 }
 
 #[derive(Deserialize, Serialize, Default)]
@@ -107,7 +119,7 @@ struct Entry {
     instance_matched: bool,
     timing: Timing,
     #[serde(skip_serializing_if = "Option::is_none")]
-    diagnostic: Option<legacy::Observation>,
+    diagnostic: Option<Box<Observation>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     estimate: Option<(i64, i64)>,
 }
@@ -176,36 +188,8 @@ impl Base {
     }
 }
 
-fn classify(binding: Option<&ClockBinding>, base: &Manifest) -> io::Result<&'static str> {
-    let Some(clock) = binding else {
-        return Ok("missing_binding");
-    };
-    if clock.domain.len() > 110
-        || !clock
-            .domain
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-:".contains(&b))
-        || !clock.frequency_hz.bytes().all(|b| b.is_ascii_digit())
-        || ticks(&clock.frequency_hz)? <= 0
-    {
-        return Err(input_error("invalid runtime clock declaration"));
-    }
-    Ok(if !clock.same_boot {
-        "boot_not_attested"
-    } else if clock.domain != base.qpc_clock_domain {
-        "domain_mismatch"
-    } else if clock.frequency_hz != base.frequency_hz {
-        "frequency_mismatch"
-    } else {
-        "caller_attested_qpc"
-    })
-}
-
 fn read_input(request: &Import, base: &Base) -> io::Result<(Header, Vec<Entry>)> {
-    let plugin = REGISTRY
-        .iter()
-        .find(|p| p.id == request.adapter)
-        .ok_or_else(|| input_error("unknown runtime adapter"))?;
+    let mut adapter = adapter::bind(request, &base.manifest)?;
     let name = &request.input_id;
     if !(1..=64).contains(&name.len())
         || !name
@@ -214,23 +198,7 @@ fn read_input(request: &Import, base: &Base) -> io::Result<(Header, Vec<Entry>)>
     {
         return Err(input_error("invalid runtime input ID"));
     }
-    if plugin.wall_time && request.clock.is_some()
-        || !plugin.wall_time && (request.same_host || request.single_json)
-    {
-        return Err(input_error("clock and format options do not match adapter"));
-    }
-    let mapping = legacy::Mapping::new(&base.manifest);
-    let clock_state = if plugin.wall_time {
-        if !request.same_host {
-            "host_not_attested"
-        } else if mapping.is_none() {
-            "unsupported_anchors"
-        } else {
-            "utc_ms_estimate"
-        }
-    } else {
-        classify(request.clock.as_ref(), &base.manifest)?
-    };
+    let clock_state = adapter.clock_state;
     let aligned = matches!(clock_state, "caller_attested_qpc" | "utc_ms_estimate");
     let window = ticks(&base.manifest.qpc_start)?..ticks(&base.manifest.qpc_end)?;
     let suffix = if request.single_json { "json" } else { "jsonl" };
@@ -268,12 +236,7 @@ fn read_input(request: &Import, base: &Base) -> io::Result<(Header, Vec<Entry>)>
         } else {
             &bytes
         };
-        let (timing, diagnostic) = (plugin.decode)(data, line).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("invalid timing metadata on line {line}"),
-            )
-        })?;
+        let (timing, diagnostic) = adapter.decode(data, line)?;
         if let Some(last) = prev {
             let Some(delta) = timing.seq.0.checked_sub(last).filter(|d| *d > 0) else {
                 return Err(input_error(
@@ -296,19 +259,15 @@ fn read_input(request: &Import, base: &Base) -> io::Result<(Header, Vec<Entry>)>
         let point = if let Some(d) = &diagnostic {
             coverage.rate_limited_rows += usize::from(d.rate_limited);
             coverage.error_rows += usize::from(d.diagnostic_error);
+            if let Some(stats) = &mut adapter.diagnostics {
+                stats.observe(line, d);
+            }
             d.epoch_ms.map(|ms| {
-                let (start, end) = mapping
-                    .as_ref()
-                    .map(|v| v.interval(ms, d.bucket_ms))
-                    .unwrap_or((0, 0));
-                let a = start.max(i128::from(window.start));
-                let b = end.min(i128::from(window.end));
-                if aligned && a < b {
-                    estimate = Some((a as i64, b as i64));
-                    a as i64
-                } else {
-                    -1
-                }
+                estimate = adapter
+                    .calibration
+                    .as_mut()
+                    .and_then(|c| c.observe(ms, d.bucket_ms));
+                estimate.map_or(-1, |(a, _)| a)
             })
         } else {
             timing.qpc.map(|q| q.0 as i64)
@@ -388,6 +347,8 @@ fn read_input(request: &Import, base: &Base) -> io::Result<(Header, Vec<Entry>)>
             clock: request.clock.clone(),
             reported_drops: request.reported_drops,
             coverage,
+            calibration: adapter.calibration.map(|c| c.report()),
+            diagnostics: adapter.diagnostics,
         },
         entries,
     ))
@@ -395,16 +356,47 @@ fn read_input(request: &Import, base: &Base) -> io::Result<(Header, Vec<Entry>)>
 
 fn summary(header: &Header, base: &Base) -> io::Result<Value> {
     let m = &base.manifest;
-    Ok(
-        json!({"receipt":header,"clock_state":header.clock_state,"target_coverage":base.target_coverage,
+    let mut result = json!({"receipt":header,"clock_state":header.clock_state,"target_coverage":base.target_coverage,
         "loss_state":if header.coverage.sequence_gaps!=0 || header.reported_drops.is_some_and(|n|n>0) {
             "gaps_or_drops"
         } else if header.reported_drops==Some(0) {"zero_reported"} else {"unknown"},
         "etw":{"source":m.source,"capture_id":m.capture_id,"rows":m.rows,"qpc_start":m.qpc_start,
             "qpc_end":m.qpc_end,"frequency_hz":m.frequency_hz,"coverage_complete":m.coverage_complete,
             "native_loss":m.native_loss,"receipt":m.etw_receipt},
-        "ordering":"display_only_no_causality","runtime_window":"observed_rows_only"}),
-    )
+        "ordering":"display_only_no_causality","runtime_window":"observed_rows_only"});
+    result["source_coverage"] = observation::source_coverage(header);
+    if let Some(d) = &header.diagnostics {
+        result["normalization"] = d.normalization();
+    }
+    if let Some(c) = &header.calibration {
+        result["time_overlap_scope"] = json!("source_envelope");
+        result["time_overlap"] = json!(c.time_overlap);
+        result["overlapping_buckets"] = json!(c.overlapping_buckets);
+        result["window_delta_ms"] = json!(c.window_delta_ms);
+        result["anchor_residual_ms"] = json!(c.anchor_residual_ms);
+        result["anchor_tolerance_ms"] = json!(c.anchor_tolerance_ms);
+        result["estimated_rows"] = json!(header.coverage.placed);
+        let mut reasons = Vec::new();
+        if c.time_overlap == Some(false) {
+            reasons.push("no_time_overlap");
+        } else if c.overlapping_buckets == Some(0) {
+            reasons.push("no_bucket_in_window");
+        }
+        if header.clock_state != "utc_ms_estimate" {
+            reasons.push(&header.clock_state);
+        }
+        if header.coverage.outside_capture > 0 && c.time_overlap != Some(false) {
+            reasons.push("outside_capture");
+        }
+        if header.coverage.wrong_instance > 0 {
+            reasons.push("wrong_instance");
+        }
+        if header.coverage.missing_time > 0 {
+            reasons.push("missing_time");
+        }
+        result["unplaced_reasons"] = json!(reasons);
+    }
+    Ok(result)
 }
 
 pub(crate) fn plan(request: Import) -> io::Result<Value> {
@@ -418,8 +410,7 @@ fn prepare(request: Import, persist: bool) -> io::Result<Value> {
     let base = Base::open(&request.capture_id)?;
     let (header, entries) = read_input(&request, &base)?;
     let mut result = summary(&header, &base)?;
-    let bytes = archive::encode(&header, &entries)?;
-    let id = archive::id(&bytes);
+    let (id, bytes) = archive::encode(&header, &entries, persist)?;
     result["state"] = json!(if persist { "sealed" } else { "planned" });
     if persist {
         archive::publish(&id, &bytes)?;
