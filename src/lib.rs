@@ -88,15 +88,12 @@ fn operation_response(id: Value, outcome: io::Result<Value>) -> Value {
             } else {
                 -32010
             };
+            let data = evidence::error_data(&failure);
             json!({
-                "jsonrpc": "2.0", "id": id, "error": {
-                    "code": code,
-                    "message": if code == -32602 { "Invalid evidence parameters" } else { "Evidence operation failed" },
-                    "data": {
-                        "kind": format!("{:?}", failure.kind()),
-                        "os_error": failure.raw_os_error(),
-                        "detail": failure.to_string()
-                    }
+                "jsonrpc":"2.0","id":id,"error":{
+                    "code":code,
+                    "message":if code == -32602 {"Invalid evidence parameters"}else{"Evidence operation failed"},
+                    "data":data
                 }
             })
         }

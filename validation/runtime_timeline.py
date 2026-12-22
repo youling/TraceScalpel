@@ -135,16 +135,28 @@ def main():
         legacy.write_text(json.dumps({
             "kind": "hook_event", "event": "first_hit", "epoch_ms": epoch_ms,
             "driver_pid": 12345, "t_ms": 5,
-            "sample": {"hit_index": 1, "tid": 770, "caller_module": "sentinel.dll"},
+            "sample": {"hit_index": 1, "tid": 770, "caller_module": "sentinel.dll",
+                       "epoch_ms": epoch_ms + 1, "t_ms": 8},
         }) + "\n", encoding="utf-8")
-        legacy_id = call(executable, root, "camera.import_runtime", {
+        report = call(executable, root, "camera.import_runtime", {
             "adapter": "frida.diagnostics.v1", "input_id": "legacy",
             "capture_id": capture_id, "same_host": True,
-        })["timeline_id"]
+        })
+        legacy_id = report["timeline_id"]
+        if (report["normalization"]["count"] != 1 or report["overlapping_buckets"] != 1
+                or report["time_overlap"] is not True or report["estimated_rows"] != 1):
+            raise ValueError("Legacy diagnostic normalization, overlap or placement was incorrect")
         legacy_events = read_timeline(executable, root, legacy_id)
         matches = [event for event in legacy_events if event["source"] == "frida.diagnostics.v1"]
         if len(matches) != 1 or matches[0]["qpc"] is not None or matches[0]["epoch_ms"] != str(epoch_ms):
             raise ValueError("Legacy synthetic event did not retain its approximate timestamp")
+        observed = matches[0]
+        calibration = report["receipt"]["calibration"]
+        # One millisecond of resolution, one of UTC jitter. Relative jitter is separate.
+        expected = 2 + calibration["anchor_residual_ms"] + calibration["max_anchor_span_ms"]
+        if (observed["confidence"] != "low" or abs(observed["uncertainty_ms"] - expected) > 1e-8
+                or observed["time_basis"] != "estimated_utc_from_anchor"):
+            raise ValueError("UTC uncertainty used a relative timestamp or omitted a component")
         if matches[0]["instance"] != "unknown" or matches[0]["time_quality"] != "utc_ms_estimate":
             raise ValueError("Legacy synthetic event misstates instance or time precision")
         if not isinstance(legacy_id, str) or Path(legacy_id).name != legacy_id or legacy_id in ("", ".", ".."):

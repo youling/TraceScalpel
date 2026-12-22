@@ -43,10 +43,32 @@
 
 **计数诊断。** 每行一种已知形态，支持事件、统计快照、就绪、健康及停采后健康记录。仅保存数值、布尔状态和固定分类。额外字段不进入派生数据。输入文件仍由操作者保管。
 
-- 事件 `kind=hook_event` 优先读 `epoch_ms`，也接受 `sample.epoch_ms`。外层与内层时间冲突则拒绝。保留 `t_ms` 为相对毫秒。来源没有逐事件全局序号，使用一基行号，`sequence_scope=input_line`。
+- 事件 `kind=hook_event` 优先读 `epoch_ms`，也接受 `sample.epoch_ms`。同名字段的冲突按下表逐项判断。保留 `t_ms` 为相对毫秒。来源没有逐事件全局序号，使用一基行号，`sequence_scope=input_line`。
 - 统计快照使用 `written_epoch_ms` 或带明确时区的 `written_at_local`。保留 `stats_seq`，不将累计命中数跨行相加。只在各项均有有效计数与样本量且总数一致时返回 `inferred_unretained`。它表示估算未保留样本，不能当作传输丢失。限流或异常行单独计数。外部监测的相对秒数、对象内容和自由文本不作为该接口的时钟。
 - 停采后健康监测使用带时区的 `at_local`，`elapsed_s` 仅为单独的相对秒数。就绪与健康分别使用 `ready_at_local`、`sampled_at_local`。保留样本上限和有限状态。驱动 PID 不转成目标 PID。只有 `target_pid` 与 `target_creation_filetime` 同时命中父封存选择器才标为匹配。
-- 旧格式使用父封存首尾两组 QPC/FILETIME 锚点做整数线性估算。锚点必须包围封存、时钟递增、频率一致。整数 epoch 毫秒保留 1 ms 桶，带时区文本按小数位保留 1 s、100 ms、10 ms 或 1 ms 的时间桶。取样跨度超过 1 ms 或两端名义时长相差超过 2 ms 时停止换算。这两项是拒绝明显异常的工程阈值，无法保证真实误差上限。保留 `epoch_ms` 和 `estimated_bucket_qpc` 的半开区间。区间裁到已录窗口，允许同一毫秒内多条并列。
+- 旧格式使用父封存首尾两组 QPC/FILETIME 锚点做整数线性估算。锚点必须包围封存、时钟递增、频率一致。整数 epoch 毫秒保留 1 ms 桶，带时区文本按小数位保留 1 s、100 ms、10 ms 或 1 ms 的时间桶。取样跨度超过 1 ms 或两端名义时长之差超过本次锚点容差 时停止换算。这两项是拒绝明显异常的工程阈值，无法保证真实误差上限。保留 `epoch_ms` 和 `estimated_bucket_qpc` 的半开区间。区间裁到已录窗口，允许同一毫秒内多条并列。
+
+### v0.5 诊断选项与回执
+
+仅在 `frida.diagnostics.v1` 的计划和导入参数中使用。两次请求用同一组参数，导入时带上预检返回的原始 `input_sha256` 作为 `expected_sha256`，核对实际 ID 和计划 ID。两个容差均为 0 到 100 的整数毫秒，互相独立。若要复现 0.4 的两个阈值，分别设为 0 和 2。
+
+| 参数 | 默认 | 作用 |
+| --- | --- | --- |
+| `timestamp_tolerance_ms` | 同主机声明为真时 5，其他情况 0 | 各自比较内外两份 `epoch_ms` 和两份 `t_ms`。容差内保留外层事件时间和内层采样时间。超出即以 `-32602` 返回行、字段、内外值、绝对差、阈值，不发布部分封存。 |
+| `anchor_tolerance_ms` | 5 | 只比较两锚点间 UTC 与 QPC 的时长残差。超限记录为 `anchor_residual_exceeds_tolerance`。无同主机声明时始终禁止跨域放置。 |
+
+以下三行演示旧记录的事件、累计快照和健康状态。时间均为假值。
+
+```jsonl
+{"kind":"hook_event","event":"first_hit","epoch_ms":1000,"t_ms":9,"sample":{"epoch_ms":1002,"t_ms":10}}
+{"stats_seq":1,"written_epoch_ms":1003,"hooks":[{"count":100,"sample_count":30,"disabled":true}]}
+{"sampled_at_local":"1970-01-01T00:00:01.004Z","alive":true}
+```
+
+- 同机默认下首行采用 1000 和 9。`normalization.count` 按行去重，`lines` 和 `deltas_ms` 展示前 8 个有差异的行号及各行最大差，超出时标明截断。用 `locator.line` 与 `diagnostic.normalization` 逐行复核两个原值和差。策略为 `outer-wins`。源文件保持不变。
+- `receipt.calibration` 给出两端读时最大跨度、残差、阈值和 Unix 毫秒半开区间。`time_overlap` 指来源最早至最晚时间范围和父窗是否相交，`window_delta_ms` 为两范围最近距离，相接为零且不相交。时钟不可比时均为 null。`overlapping_buckets` 是名义相交的记录数，在残差与实例判断之前统计。两条记录分处窗口两侧时，范围相交也可能为零命中。
+- `estimated_rows` 只统计已放置的 UTC 估计。严格区分 `no_time_overlap`、`no_bucket_in_window`、残差超限和实例冲突。查询保留 `time_quality=utc_ms_estimate`，增加 `time_basis=estimated_utc_from_anchor`、`confidence=low` 和 `uncertainty_ms`。该估计由桶宽、残差、最大读时跨度和内外 UTC 差相加，不含相对毫秒差，也无法界定采集延迟或真实误差上限。
+- `source_coverage` 单独报告整份输入的限流、诊断异常、序号缺口和计数。仅 `reported_drops` 提供精确事件丢失值。`samples_dropped` 未知为 null。最近一条输入快照中所有计数有效且一致时，`samples_truncated` 是命中数减保留数的推算值，本例为 70，原因记为 `inferred_unretained`。无法由此证明截断原因。累计快照不能跨行求和。限流意味着 partial，零报告丢失仍不能证明来源完整。旧封存缺少的新字段不追补。
 
 **逐事件时间投影。** 只接受单行时间对象，或 `{"type":"send","payload":{"seq":1,"qpc":"123"}}`。必需严格递增的 `seq`，可选 `qpc`、`relative_ms`、`pid`、`creation_filetime`、数值 `event_id`。拒绝其他字段。声明 `clock` 时使用 `{"domain":"<qpc_clock_domain>","frequency_hz":"<frequency_hz>","same_boot":true}`。声明方须已独立核实来源时钟。仅复制封存字段不构成同次启动的证明。可选 `uncertainty_ticks` 记录声明误差，查询不扩大区间。可选 `reported_drops` 为来源实际报告的丢失数，缺省未知。
 

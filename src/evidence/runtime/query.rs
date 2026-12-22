@@ -87,6 +87,31 @@ fn runtime_event(e: &Entry, header: &Header) -> Value {
     if let Some(d) = &e.diagnostic {
         value["kind"] = json!(d.category);
         value["epoch_ms"] = json!(d.epoch_ms.map(|v| v.to_string()));
+        if let Some(c) = &header.calibration {
+            if e.placement == super::Placement::Placed {
+                value["confidence"] = json!("low");
+                value["time_basis"] = json!("estimated_utc_from_anchor");
+                value["uncertainty_ms"] = json!(
+                    c.anchor_residual_ms
+                        .zip(c.max_anchor_span_ms)
+                        .map(|(ms, span)| ms
+                            + span
+                            + f64::from(d.bucket_ms)
+                            + d.epoch_jitter() as f64)
+                );
+            } else if matches!(
+                e.placement,
+                super::Placement::OutsideCapture | super::Placement::ClockUnaligned
+            ) {
+                value["reason"] = json!(if e.placement == super::Placement::ClockUnaligned {
+                    &header.clock_state
+                } else if c.time_overlap == Some(false) {
+                    "no_time_overlap"
+                } else {
+                    "outside_capture"
+                });
+            }
+        }
         value["diagnostic"] = json!(d);
         value["sequence_scope"] = json!("input_line");
         value["estimated_bucket_qpc"] =

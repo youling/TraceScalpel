@@ -3,18 +3,22 @@ use super::{Deserialize, Serialize, Value, input_error, io, json};
 use serde::de::{self, Deserializer, Visitor};
 use std::fmt;
 
-type Decode = fn(&[u8], usize) -> io::Result<(Timing, Option<super::legacy::Observation>)>;
+use super::{
+    DEFAULT_TOLERANCE, Diagnostics, Import, MAX_TOLERANCE, Manifest, clock,
+    observation::Observation,
+};
+type Decode = fn(&[u8], usize, u32) -> io::Result<(Timing, Option<Box<Observation>>)>;
 pub(super) struct RuntimeProbeAdapter {
     pub id: &'static str,
-    pub decode: Decode,
-    pub wall_time: bool,
+    decode: Decode,
+    wall_time: bool,
     description: &'static str,
 }
 
 pub(super) const REGISTRY: &[RuntimeProbeAdapter] = &[
     RuntimeProbeAdapter {
         id: "frida.timing.v1",
-        decode: |line, _| frida_timing(line).map(|t| (t, None)),
+        decode: |line, _, _| frida_timing(line).map(|t| (t, None)),
         wall_time: false,
         description: "Offline JSONL timing projection or saved send envelopes with timing-only payloads",
     },
@@ -28,8 +32,85 @@ pub(super) const REGISTRY: &[RuntimeProbeAdapter] = &[
 
 impl RuntimeProbeAdapter {
     pub fn contract(&self) -> Value {
-        json!({"id":self.id,"role":"observation","format":"jsonl","version":1,
-            "description":self.description,"clock":if self.wall_time {"estimated_utc_ms"}else{"event_qpc"},"live":false,"requires_elevation":false})
+        let mut info = json!({"id":self.id,"role":"observation","format":"jsonl","version":1,
+            "description":self.description,"clock":if self.wall_time {"estimated_utc_ms"}else{"event_qpc"},"live":false,"requires_elevation":false});
+        if self.wall_time {
+            info["options"] = json!({"same_host_timestamp_tolerance_ms":super::DEFAULT_TOLERANCE,
+                "unattested_timestamp_tolerance_ms":0,"anchor_tolerance_ms":super::DEFAULT_TOLERANCE,
+                "max_tolerance_ms":super::MAX_TOLERANCE,"normalization":"outer-wins"});
+        }
+        info
+    }
+}
+
+// Per-request state belongs to the selected decoder. Listing the registry
+// cannot open a capture or initialize an unused clock model.
+pub(super) struct Bound {
+    decode: Decode,
+    tolerance: u32,
+    pub clock_state: &'static str,
+    pub calibration: Option<clock::Calibration>,
+    pub diagnostics: Option<Diagnostics>,
+}
+pub(super) fn bind(request: &Import, base: &Manifest) -> io::Result<Bound> {
+    let plugin = REGISTRY
+        .iter()
+        .find(|p| p.id == request.adapter)
+        .ok_or_else(|| input_error("unknown runtime adapter"))?;
+    let mut bound = Bound {
+        decode: plugin.decode,
+        tolerance: 0,
+        clock_state: "missing_binding",
+        calibration: None,
+        diagnostics: None,
+    };
+    if plugin.wall_time {
+        let tolerance = request
+            .timestamp_tolerance_ms
+            .unwrap_or(if request.same_host {
+                DEFAULT_TOLERANCE
+            } else {
+                0
+            });
+        let anchor = request.anchor_tolerance_ms.unwrap_or(DEFAULT_TOLERANCE);
+        if request.clock.is_some() || tolerance > MAX_TOLERANCE || anchor > MAX_TOLERANCE {
+            return Err(input_error("invalid diagnostic clock or tolerance"));
+        }
+        let calibration = clock::Calibration::new(base, request.same_host, anchor);
+        bound.clock_state = calibration.state();
+        bound.calibration = Some(calibration);
+        bound.tolerance = tolerance;
+        bound.diagnostics = Some(Diagnostics::new(tolerance));
+    } else {
+        if request.same_host
+            || request.single_json
+            || request.timestamp_tolerance_ms.is_some()
+            || request.anchor_tolerance_ms.is_some()
+        {
+            return Err(input_error("diagnostic options require a UTC adapter"));
+        }
+        bound.clock_state = clock::classify(request.clock.as_ref(), base)?;
+    }
+    Ok(bound)
+}
+impl Bound {
+    pub fn decode(
+        &self,
+        data: &[u8],
+        line: usize,
+    ) -> io::Result<(Timing, Option<Box<Observation>>)> {
+        (self.decode)(data, line, self.tolerance).map_err(|err| {
+            if err
+                .get_ref()
+                .is_some_and(|e| e.is::<super::observation::Conflict>())
+            {
+                return err;
+            }
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid timing metadata on line {line}"),
+            )
+        })
     }
 }
 
@@ -94,7 +175,11 @@ fn frida_timing(line: &[u8]) -> io::Result<Timing> {
     if !object(line) {
         return Err(input_error("expected JSON object"));
     }
-    let timing = if let Ok(envelope) = serde_json::from_slice::<SendEnvelope>(line) {
+    let timing = if let Ok(timing) = serde_json::from_slice::<Timing>(line) {
+        timing
+    } else {
+        let envelope = serde_json::from_slice::<SendEnvelope>(line)
+            .map_err(|_| input_error("expected timing metadata only"))?;
         if envelope.message_type != "send" {
             return Err(input_error("expected a timing send envelope"));
         }
@@ -102,9 +187,6 @@ fn frida_timing(line: &[u8]) -> io::Result<Timing> {
             return Err(input_error("expected timing object"));
         }
         serde_json::from_str::<Timing>(envelope.payload.get())
-            .map_err(|_| input_error("expected timing metadata only"))?
-    } else {
-        serde_json::from_slice::<Timing>(line)
             .map_err(|_| input_error("expected timing metadata only"))?
     };
     if timing.qpc.is_some_and(|tick| tick.0 > i64::MAX as u64)

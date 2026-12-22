@@ -14,14 +14,37 @@ use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 const FILE: &str = "timeline.jsonl";
 
-pub(super) fn encode(header: &Header, entries: &[Entry]) -> io::Result<Vec<u8>> {
+// Plan and publish hash identical bytes. Plan retains just one reusable line.
+pub(super) fn encode(
+    header: &Header,
+    entries: &[Entry],
+    persist: bool,
+) -> io::Result<(String, Vec<u8>)> {
     let mut bytes = Vec::new();
-    let mut remaining = MAX_ARTIFACT_BYTES;
-    super::super::write_json_line(&mut bytes, header, &mut remaining)?;
-    for row in entries {
-        super::super::write_json_line(&mut bytes, row, &mut remaining)?;
+    let mut line = serde_json::to_vec(header)?;
+    if line.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(invalid_data("timeline header exceeds budget"));
     }
-    Ok(bytes)
+    let mut remaining = MAX_ARTIFACT_BYTES;
+    let mut hash = Sha256::new();
+    let mut emit = |line: &mut Vec<u8>| -> io::Result<()> {
+        line.push(b'\n');
+        remaining = remaining
+            .checked_sub(line.len() as u64)
+            .ok_or_else(|| invalid_data("timeline exceeds budget"))?;
+        hash.update(&*line);
+        if persist {
+            bytes.extend_from_slice(line);
+        }
+        line.clear();
+        Ok(())
+    };
+    emit(&mut line)?;
+    for row in entries {
+        serde_json::to_writer(&mut line, row)?;
+        emit(&mut line)?;
+    }
+    Ok((format!("timeline-{:x}", hash.finalize()), bytes))
 }
 
 pub(super) fn id(bytes: &[u8]) -> String {

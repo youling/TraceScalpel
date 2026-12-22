@@ -683,3 +683,143 @@ fn runtime_import_bounds_loss_and_supplement_integrity() {
     drop(oversized);
     assert!(client.call(import, req)["error"].is_object());
 }
+
+#[test]
+fn runtime_diagnostic_compatibility_and_window_replay() {
+    let scratch = Scratch::new();
+    let mut client = EvidenceClient::start(&scratch);
+    let parent = client.ok(
+        "camera.record_fixture",
+        json!({"backend":"segments","source":"etw_owned"}),
+    );
+    let input = scratch.0.join("runtime-drift.jsonl");
+    let req = json!({"capture_id":parent["capture_id"],"adapter":"frida.diagnostics.v1","input_id":"drift","same_host":true});
+    let plan = "camera.plan_runtime_import";
+    let mut records = String::new();
+    for line in 1..=12 {
+        let delta = match line {
+            1 => 2,
+            6 | 7 => 1,
+            _ => 0,
+        };
+        let time = 1000 + line;
+        let row = json!({"kind":"hook_event","event":"first_hit","epoch_ms":time,"t_ms":line,
+            "sample":{"epoch_ms":time+delta,"t_ms":line+delta,"ignored":"DO_NOT_KEEP"}});
+        records.push_str(&format!("{row}\n"));
+    }
+    fs::write(&input, &records).unwrap();
+    let first = client.ok(plan, req.clone());
+    assert_eq!(first["receipt"]["coverage"]["rows"], 12);
+    assert_eq!(first["normalization"]["count"], 3);
+    assert_eq!(first["normalization"]["lines"], json!([1, 6, 7]));
+    assert_eq!(first["normalization"]["deltas_ms"], json!([2, 1, 1]));
+    let mut strict = req.clone();
+    strict["timestamp_tolerance_ms"] = json!(0);
+    let error = client.call(plan, strict);
+    assert_eq!(error["error"]["code"], -32602);
+    let data = &error["error"]["data"];
+    assert_eq!(data["line"], 1);
+    assert_eq!(data["field"], "epoch_ms");
+    assert_eq!(data["outer_ms"], 1001);
+    assert_eq!(data["inner_ms"], 1003);
+    assert_eq!(data["delta_ms"], 2);
+    assert_eq!(data["tolerance_ms"], 0);
+    assert!(!error.to_string().contains("DO_NOT_KEEP"));
+    assert_eq!(fs::read_to_string(&input).unwrap(), records);
+    for seq in 1..=54 {
+        let row = json!({"target_pid":555,"stats_seq":seq,"written_epoch_ms":2000+seq,"counts":{"x":100}});
+        records.push_str(&format!("{row}\n"));
+    }
+    for _ in 0..10 {
+        records.push_str(
+            r#"{"target_pid":555,"sampled_at_local":"1970-01-01T00:00:03Z","alive":true}"#,
+        );
+        records.push('\n');
+    }
+    fs::write(&input, &records).unwrap();
+    let preview = client.ok(plan, req.clone());
+    let counts = &preview["receipt"]["coverage"];
+    assert_eq!(counts["rows"], 76);
+    assert_eq!(counts["placed"], 0);
+    assert_eq!(counts["unknown_instance"], 76);
+    assert_eq!(counts["error_rows"], 0);
+    assert_eq!(preview["time_overlap"], false);
+    assert_eq!(preview["overlapping_buckets"], 0);
+    assert_eq!(preview["time_overlap_scope"], "source_envelope");
+    assert!(preview["window_delta_ms"].as_f64().unwrap() > 0.0);
+    let source = &preview["source_coverage"];
+    assert_eq!(source["state"], "unknown");
+    assert_eq!(source["loss_state"], "unknown");
+    assert!(
+        source["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("missing_sample_count"))
+    );
+    for k in ["samples_truncated", "samples_dropped", "events_dropped"] {
+        assert_eq!(source["counters"].get(k), Some(&Value::Null));
+    }
+    let id = &preview["planned_timeline_id"];
+    assert!(!scratch.0.join(id.as_str().unwrap()).exists());
+    let sealed = client.ok("camera.import_runtime", req.clone());
+    assert_eq!(&sealed["timeline_id"], id);
+    assert_eq!(fs::read_to_string(&input).unwrap(), records);
+    let file =
+        fs::read_to_string(scratch.0.join(id.as_str().unwrap()).join("timeline.jsonl")).unwrap();
+    assert!(!file.contains("DO_NOT_KEEP"));
+    drop(client);
+    let mut client = EvidenceClient::start(&scratch);
+    let mut query = json!({"timeline_id":id,"view":"unplaced","limit":7});
+    let mut seen = 0;
+    loop {
+        let page = client.ok("camera.query_timeline", query.clone());
+        assert_eq!(page["normalization"], preview["normalization"]);
+        assert_eq!(&page["source_coverage"], source);
+        for row in page["events"].as_array().unwrap() {
+            seen += 1;
+            assert_eq!(row["locator"]["line"], seen);
+            if row["placement"] == "clock_unaligned" {
+                assert_eq!(row["reason"], preview["clock_state"]);
+            } else {
+                assert_eq!(row["reason"], "no_time_overlap");
+            }
+            assert_eq!(row["instance"], "unknown");
+            if seen == 1 {
+                assert_eq!(row["epoch_ms"], "1001");
+                assert_eq!(row["relative_ms"], "1");
+                let changes = &row["diagnostic"]["normalization"];
+                assert_eq!(changes[0]["inner_ms"], 1003);
+                assert_eq!(changes[1]["field"], "t_ms");
+                assert_eq!(changes[1]["inner_ms"], 3);
+            }
+        }
+        if page["next_cursor"].is_null() {
+            break;
+        }
+        query["cursor"] = page["next_cursor"].clone();
+    }
+    assert_eq!(seen, 76);
+    let snapshot = r#"{"stats_seq":1,"hooks":[{"count":100,"sample_count":30,"disabled":true}]}"#;
+    fs::write(&input, format!("{snapshot}\n{snapshot}")).unwrap();
+    let mut exact = req.clone();
+    exact["reported_drops"] = json!(0);
+    let partial = client.ok(plan, exact);
+    let source = &partial["source_coverage"];
+    assert_eq!(source["state"], "partial");
+    assert_eq!(source["counters"]["samples_truncated"], 70);
+    assert_eq!(source["counters"]["samples_truncated_basis"], "inferred");
+    assert_eq!(source["counters"]["rate_limited"], true);
+    assert_eq!(source["counters"]["events_dropped"], 0);
+    assert_eq!(source["loss_state"], "exact");
+    let anomaly = r#"{"kind":"hook_event","event":"first_hit","t_ms":40,"sample":{"t_ms":20}}"#;
+    fs::write(&input, anomaly).unwrap();
+    let error = client.call(plan, req.clone());
+    assert_eq!(error["error"]["data"]["delta_ms"], 20);
+    assert_eq!(error["error"]["data"]["tolerance_ms"], 5);
+    let mut qpc = req;
+    qpc["adapter"] = json!("frida.timing.v1");
+    qpc["same_host"] = json!(false);
+    qpc["anchor_tolerance_ms"] = json!(5);
+    fs::write(&input, r#"{"seq":1,"qpc":1}"#).unwrap();
+    assert_eq!(client.call(plan, qpc)["error"]["code"], -32602);
+}
