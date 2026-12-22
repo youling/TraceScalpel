@@ -1,5 +1,8 @@
 # Agent API 与舰队调用
 
+0.7.0 新增[独立离线源](OFFLINE-SOURCE.md)的 `camera.seal_source`、`camera.verify_source`、`camera.query_source`。目标录制可在 `capture.buffering` 选择 `memory` 或 `segmented`。通过 `camera.capabilities.target_recording.buffering` 发现模式与上限，通过 `camera.plan_capture` 核对实际选择。参见[过滤、缓冲和回执](FILTERING.md)。
+
+
 TraceScalpel 以 API 为采集、核验和查询的主入口。后续 CLI、GUI、MCP 或舰队适配器复用同一业务接口。Windows 采集在目标节点执行。其他平台可独立实现各自的采集层，并沿用适合的接口语义。
 
 ## 节点内接口

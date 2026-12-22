@@ -52,7 +52,7 @@ fn row(sequence: i64, qpc_offset: i64, pid: u32) -> Row {
 fn synthetic_capture(rows: Vec<Row>, complete: bool) -> target::Capture {
     let clock = timebase::sample().unwrap();
     target::Capture {
-        rows,
+        rows: rows.into(),
         frequency_hz: clock.frequency_hz.clone(),
         utc_anchors: vec![clock],
         coverage_qpc: (QPC_START, QPC_START + 10),
@@ -342,4 +342,67 @@ fn malformed_observation_markers_are_rejected() {
     let mut receipt = base;
     receipt["observation"]["markers"][1]["marker_id"] = json!("a");
     assert!(marker_window(&serde_json::from_value(receipt).unwrap(), &range).is_err());
+}
+
+#[test]
+fn staged_capture_exceeds_memory_window_and_seals_in_callback_order() {
+    let root = Scratch::new();
+    for backend in [Backend::Sqlite, Backend::Redb, Backend::Segments] {
+        let temp = root.0.join("fixture.pending");
+        let mut capture = synthetic_capture(Vec::new(), true);
+        capture.receipt["selectors"]["buffering"] = json!("segmented");
+        capture.receipt["selectors"]["max_rows"] = json!(24576);
+        let rows = (1..=24576)
+            .map(|n| {
+                let mut r = row(n, if n == 8 { 10 } else { n % 10 }, 10);
+                // Exactly 6 MiB in 24,576 rows before early-stop clipping.
+                let end = r.data.len() - 2;
+                let pad = 256 - r.data.len();
+                r.data.splice(end..end, std::iter::repeat_n(b'x', pad));
+                assert_eq!(r.data.len(), 256);
+                r
+            })
+            .collect();
+        capture.rows = target::Batches::staged_fixture(&temp, rows, QPC_START + 10).unwrap();
+        let outcome = seal_target_capture(&root.0, backend, capture).unwrap();
+        assert!(!temp.exists());
+        assert_eq!(outcome["rows"], 24575);
+        let id = outcome["capture_id"].as_str().unwrap();
+        let dir = root.0.join(id);
+        let manifest = load_manifest(&dir, id).unwrap();
+        verify_sealed(&dir, &manifest).unwrap();
+        let lines = io::BufReader::new(File::open(dir.join("source.jsonl")).unwrap()).lines();
+        let seq: Vec<_> = lines
+            .map(|l| {
+                serde_json::from_str::<Value>(&l.unwrap()).unwrap()["sequence"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<i64>()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(seq, (1..=24576).filter(|n| *n != 8).collect::<Vec<_>>());
+        let page = read_page(&root.0, id, json!({"limit":2})).unwrap();
+        assert_eq!(page["events"][0]["sequence"], "10");
+        assert_eq!(page["events"][1]["sequence"], "20");
+    }
+}
+
+#[test]
+fn larger_disk_allowance_is_restricted_to_the_redb_index() {
+    let root = Scratch::new();
+    let file = root.0.join(Backend::Redb.filename());
+    File::create_new(&file)
+        .unwrap()
+        .set_len(MAX_REDB_INDEX_BYTES + 1)
+        .unwrap();
+    assert!(digest_artifact(&root.0, Backend::Redb.filename()).is_err());
+    fs::remove_file(file).unwrap();
+    let file = root.0.join("source.jsonl");
+    File::create_new(&file)
+        .unwrap()
+        .set_len(MAX_ARTIFACT_BYTES + 1)
+        .unwrap();
+    assert!(digest_artifact(&root.0, "source.jsonl").is_err());
+    fs::remove_file(file).unwrap();
 }

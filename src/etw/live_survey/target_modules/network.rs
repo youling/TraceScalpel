@@ -34,7 +34,7 @@ fn record(observer: &mut Observer, event: &EVENT_RECORD, kind: EventKind) {
         observer.retained.counts.unknown_owner += 1;
         return;
     };
-    let Some(&index) = observer.selection.by_pid.get(&pid) else {
+    let Some(index) = observer.target_index(pid) else {
         observer.retained.counts.unselected += 1;
         return;
     };

@@ -1,14 +1,11 @@
 //! Decode just the saved message framing. A borrowed tag and a map-only
 //! payload let serde validate the shared event in a single pass.
-use super::{
-    adapter::Timing,
-    stream::{self, Event},
-};
+use super::stream::{self, Event};
 use serde::{
     Deserialize, Deserializer,
     de::{MapAccess, Visitor, value::MapAccessDeserializer},
 };
-use std::{fmt, num::NonZeroU32};
+use std::fmt;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,12 +29,12 @@ fn payload<'de, D: Deserializer<'de>>(d: D) -> Result<Event, D::Error> {
     d.deserialize_map(NamedFields)
 }
 
-pub(super) fn event(data: &[u8]) -> Option<(Timing, NonZeroU32)> {
+pub(super) fn event(data: &[u8]) -> Option<Event> {
     let envelope: Envelope = stream::object(data)?;
     if envelope.tag != "send" {
         return None;
     }
-    envelope.payload.project()
+    envelope.payload.validated()
 }
 
 #[cfg(test)]

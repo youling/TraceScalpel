@@ -94,12 +94,15 @@ impl Module {
         Ok(())
     }
 
-    pub(super) fn for_event(event: &EVENT_RECORD) -> Option<&'static Self> {
+    pub(super) fn for_event(
+        selected: &[&'static Self],
+        event: &EVENT_RECORD,
+    ) -> Option<&'static Self> {
         let header = &event.EventHeader;
         if u32::from(header.Flags) & EVENT_HEADER_FLAG_CLASSIC_HEADER == 0 {
             return None;
         }
-        REGISTRY.iter().find(|module| {
+        selected.iter().copied().find(|module| {
             equal_guid(&header.ProviderId, &module.provider)
                 && (module.opcode)(header.EventDescriptor.Opcode)
         })

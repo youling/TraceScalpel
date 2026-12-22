@@ -13,8 +13,12 @@ use crate::etw::{live_collect, observe};
 use crate::storage::Row;
 use crate::timebase::{self, Clock};
 
+#[path = "target_modules/buffering.rs"]
+mod buffering;
 #[path = "target_modules/mod.rs"]
 mod modules;
+pub(crate) use buffering::Batches;
+use buffering::{Buffering, Spool};
 use modules::{EventKind, Module, REGISTRY};
 
 const MAX_PROCESSES: usize = 64;
@@ -33,6 +37,9 @@ pub(crate) struct Request {
     seconds: u16,
     processes: Vec<ProcessRequest>,
     event_kinds: Vec<EventKind>,
+    #[serde(skip)]
+    selected: Vec<&'static Module>,
+    buffering: Buffering,
     max_rows: usize,
     file_path_prefixes: Vec<String>,
     module_path_prefixes: Vec<String>,
@@ -45,6 +52,8 @@ struct WireRequest {
     seconds: u16,
     processes: Vec<ProcessRequest>,
     max_rows: usize,
+    #[serde(default)]
+    buffering: Buffering,
     #[serde(default, deserialize_with = "present")]
     event_kinds: Option<Vec<EventKind>>,
     #[serde(default, deserialize_with = "present")]
@@ -81,6 +90,8 @@ impl TryFrom<WireRequest> for Request {
             seconds: wire.seconds,
             processes: wire.processes,
             event_kinds: Vec::new(),
+            selected: Vec::new(),
+            buffering: wire.buffering,
             max_rows: wire.max_rows,
             file_path_prefixes: wire.file_path_prefixes.unwrap_or_default(),
             module_path_prefixes: wire.module_path_prefixes.unwrap_or_default(),
@@ -103,8 +114,17 @@ impl TryFrom<WireRequest> for Request {
             }
             _ => return Err("select capture modules or use legacy event_kinds and path fields"),
         }
+        // Compile only supported and requested providers, in registry order.
+        request.selected = REGISTRY
+            .iter()
+            .filter(|m| request.event_kinds.contains(&m.kind))
+            .collect();
         Ok(request)
     }
+}
+
+pub(crate) fn buffering_catalog() -> Value {
+    json!({"default":Buffering::Memory,"modes":[Buffering::Memory.plan(), Buffering::Segmented.plan()]})
 }
 
 pub(crate) fn module_catalog() -> Vec<Value> {
@@ -169,9 +189,11 @@ impl Request {
     }
 
     pub(crate) fn validate(&self) -> io::Result<()> {
-        if !(1..=60).contains(&self.seconds) || !(1..=MAX_ROWS).contains(&self.max_rows) {
+        if !(1..=60).contains(&self.seconds)
+            || !(1..=self.buffering.rows()).contains(&self.max_rows)
+        {
             return Err(invalid(
-                "target ETW requires 1 to 60 seconds and 1 to 8192 rows",
+                "target ETW requires 1 to 60 seconds and a positive row count within the selected buffering limit",
             ));
         }
         if !(1..=MAX_PROCESSES).contains(&self.processes.len()) {
@@ -270,7 +292,8 @@ impl Request {
             "processes": self.processes,
             "seconds": self.seconds,
             "max_rows": self.max_rows,
-            "max_retained_metadata_bytes": MAX_METADATA_BYTES,
+            "max_retained_metadata_bytes": self.buffering.bytes(),
+            "buffering": self.buffering.plan(),
             "measure_visibility": self.measure_visibility,
             "requested_provider_flags": self.flags().required,
         }))
@@ -278,7 +301,7 @@ impl Request {
 }
 
 pub(crate) struct Capture {
-    pub(crate) rows: Vec<Row>,
+    pub(crate) rows: Batches,
     pub(crate) frequency_hz: String,
     pub(crate) utc_anchors: Vec<Clock>,
     pub(crate) coverage_qpc: (i64, i64),
@@ -312,12 +335,15 @@ struct Counts {
     decoder_gap: u64,
     row_budget_dropped: u64,
     byte_budget_dropped: u64,
+    queue_dropped: u64,
     retained: usize,
     retained_metadata_bytes: usize,
 }
 
 struct Retained {
     rows: Vec<Row>,
+    spool: Option<Spool>,
+    scratch: Vec<u8>,
     max_rows: usize,
     measure_visibility: bool,
     counts: Counts,
@@ -327,10 +353,19 @@ impl Retained {
     fn new(max_rows: usize) -> Self {
         Self {
             rows: Vec::with_capacity(max_rows),
+            spool: None,
+            scratch: Vec::with_capacity(512),
             max_rows,
             measure_visibility: false,
             counts: Counts::default(),
         }
+    }
+
+    fn segmented(max_rows: usize, file: &std::path::Path) -> io::Result<Self> {
+        let mut retained = Self::new(buffering::BATCH_ROWS);
+        retained.max_rows = max_rows;
+        retained.spool = Some(Spool::start(file)?);
+        Ok(retained)
     }
 
     fn add(
@@ -340,10 +375,20 @@ impl Retained {
         process: &ProcessRequest,
         metadata: impl Serialize,
     ) {
-        if self.rows.len() == self.max_rows {
+        if self.counts.retained == self.max_rows {
             self.counts.row_budget_dropped += 1;
             return;
         }
+        let byte_limit = match &mut self.spool {
+            Some(spool) => {
+                if !spool.ready(&mut self.rows) {
+                    self.counts.queue_dropped += 1;
+                    return;
+                }
+                Buffering::Segmented.bytes()
+            }
+            None => MAX_METADATA_BYTES,
+        };
         let header = &event.EventHeader;
         let descriptor = header.EventDescriptor;
         let recorder_visible_qpc = if self.measure_visibility {
@@ -365,27 +410,29 @@ impl Retained {
             recorder_visible_qpc,
             metadata,
         };
-        let Ok(data) = serde_json::to_vec(&details) else {
+        self.scratch.clear();
+        if serde_json::to_writer(&mut self.scratch, &details).is_err() {
             self.counts.decoder_gap += 1;
             return;
-        };
-        if data.len() > MAX_ROW_METADATA_BYTES
-            || data.len() > MAX_METADATA_BYTES - self.counts.retained_metadata_bytes
+        }
+        let size = self.scratch.len();
+        if size > MAX_ROW_METADATA_BYTES || size > byte_limit - self.counts.retained_metadata_bytes
         {
             self.counts.byte_budget_dropped += 1;
             return;
         }
-        // The exact-sized allocation keeps retained capacity tied to the byte budget.
-        let data = data.into_boxed_slice().into_vec();
-        self.counts.retained_metadata_bytes += data.len();
+        if let Some(spool) = &mut self.spool {
+            spool.account(size);
+        }
+        self.counts.retained_metadata_bytes += size;
+        self.counts.retained += 1;
         self.rows.push(Row {
-            sequence: self.rows.len() as i64 + 1,
+            sequence: self.counts.retained as i64,
             qpc: header.TimeStamp,
             process_id: process.pid,
             kind: kind.as_str().to_owned(),
-            data,
+            data: self.scratch.clone(),
         });
-        self.counts.retained = self.rows.len();
     }
 }
 
@@ -396,11 +443,18 @@ struct Observer {
 }
 
 impl Observer {
+    // Selection::pin has already verified and retained every requested instance.
+    // Its group order is the selector order. A single target needs no hash lookup.
+    fn target_index(&self, pid: u32) -> Option<usize> {
+        match self.request.processes.as_slice() {
+            [only] => (only.pid == pid).then_some(0),
+            _ => self.selection.by_pid.get(&pid).copied(),
+        }
+    }
+
     fn process(&mut self, event: &EVENT_RECORD) {
         self.retained.counts.received += 1;
-        let Some(module) = Module::for_event(event)
-            .filter(|module| self.request.event_kinds.contains(&module.kind))
-        else {
+        let Some(module) = Module::for_event(&self.request.selected, event) else {
             self.retained.counts.outside_selectors += 1;
             return;
         };
@@ -417,23 +471,33 @@ impl Observer {
         (module.observe)(self, event, module.kind);
     }
 
-    fn finish(mut self, session: live_collect::SessionReport, utc_anchors: Vec<Clock>) -> Capture {
-        // An early cutoff can precede callbacks already delivered to the observer.
-        let before_cutoff = self.retained.rows.len();
-        self.retained
-            .rows
-            .retain(|row| row.qpc < session.window.end);
-        let discarded_after_cutoff = before_cutoff - self.retained.rows.len();
-        self.retained.counts.retained = self.retained.rows.len();
-        self.retained.counts.retained_metadata_bytes =
-            self.retained.rows.iter().map(|row| row.data.len()).sum();
-        let counts = self.retained.counts;
+    fn finish(
+        self,
+        session: live_collect::SessionReport,
+        utc_anchors: Vec<Clock>,
+    ) -> io::Result<Capture> {
+        let mut counts = self.retained.counts;
+        let before_cutoff = counts.retained;
+        let mut rows =
+            Batches::finish(self.retained.spool, self.retained.rows, session.window.end)?;
         let file_selected = self.request.event_kinds.contains(&EventKind::FileOpen);
         let network_selected = self.request.flags().required & EVENT_TRACE_FLAG_NETWORK_TCPIP != 0;
-        let mut retained_per_kind = HashMap::new();
-        for row in &self.retained.rows {
-            *retained_per_kind.entry(row.kind.as_str()).or_insert(0) += 1;
-        }
+        let mut retained_per_kind = HashMap::<String, usize>::new();
+        counts.retained = 0;
+        counts.retained_metadata_bytes = 0;
+        rows.visit(|batch| {
+            counts.retained += batch.len();
+            for row in batch {
+                counts.retained_metadata_bytes += row.data.len();
+                if let Some(count) = retained_per_kind.get_mut(&row.kind) {
+                    *count += 1;
+                } else {
+                    retained_per_kind.insert(row.kind.clone(), 1);
+                }
+            }
+            Ok(())
+        })?;
+        let discarded_after_cutoff = before_cutoff - counts.retained;
         let unobserved_event_kinds: Vec<_> = self
             .request
             .event_kinds
@@ -465,6 +529,9 @@ impl Observer {
         }
         if counts.byte_budget_dropped != 0 {
             partial_reasons.push("metadata_byte_budget");
+        }
+        if counts.queue_dropped != 0 {
+            partial_reasons.push("writer_queue_full");
         }
         let mut process_status = Vec::with_capacity(self.request.processes.len());
         let mut all_running = true;
@@ -512,12 +579,13 @@ impl Observer {
             "unobserved_event_kinds": unobserved_event_kinds,
             "utc_anchors": utc_anchors,
             "counts": counts,
+            "buffering": rows.report(self.request.buffering, before_cutoff),
             "rows_discarded_after_cutoff": discarded_after_cutoff,
             "limits": {
                 "max_initial_thread_handles": MAX_PINNED_THREADS,
                 "max_open_path_utf16_units": observe::MAX_OPEN_PATH_UTF16_UNITS,
                 "max_row_metadata_bytes": MAX_ROW_METADATA_BYTES,
-                "max_total_metadata_bytes": MAX_METADATA_BYTES,
+                "max_total_metadata_bytes": self.request.buffering.bytes(),
             },
             "row_scope": ROW_SCOPE,
             "loss_scope": LOSS_SCOPE,
@@ -527,14 +595,14 @@ impl Observer {
             "network_scope": network_selected.then_some("selected classic TCP/IP and UDP/IP v2 events attributed by payload PID"),
             "sequence_order": "retained_callback_order",
         });
-        Capture {
-            rows: self.retained.rows,
+        Ok(Capture {
+            rows,
             frequency_hz,
             utc_anchors,
             coverage_qpc,
             coverage_complete,
             receipt,
-        }
+        })
     }
 }
 
@@ -585,7 +653,14 @@ fn capture_inner(
     let duration = Duration::from_secs(u64::from(request.seconds));
     let selection = std::sync::Arc::new(selection);
     let ready_selection = std::sync::Arc::clone(&selection);
-    let mut retained = Retained::new(request.max_rows);
+    let mut retained = match request.buffering {
+        Buffering::Memory => Retained::new(request.max_rows),
+        Buffering::Segmented => {
+            let file = crate::startup::evidence_directory()?
+                .join(format!("{}.pending", crate::fixture::new_etw_capture_id()?));
+            Retained::segmented(request.max_rows, &file)?
+        }
+    };
     retained.measure_visibility = request.measure_visibility;
     let observer = Observer {
         retained,
@@ -608,8 +683,12 @@ fn capture_inner(
         .into_iter()
         .flatten()
         .collect();
-    Ok(observer.finish(session, utc_anchors))
+    observer.finish(session, utc_anchors)
 }
+
+#[cfg(test)]
+#[path = "target_modules/filter_bench.rs"]
+mod filter_bench;
 
 #[cfg(test)]
 mod tests {
@@ -649,10 +728,10 @@ mod tests {
         event.EventHeader.ProviderId = ImageLoadGuid;
         for opcode in [2, 3, 4] {
             event.EventHeader.EventDescriptor.Opcode = opcode;
-            assert!(Module::for_event(&event).is_none());
+            assert!(Module::for_event(&request.selected, &event).is_none());
         }
         event.EventHeader.EventDescriptor.Opcode = 10;
-        let module = Module::for_event(&event).unwrap();
+        let module = Module::for_event(&request.selected, &event).unwrap();
         assert!(module.kind == EventKind::ModuleLoad);
         assert!(module.versions.contains(&2));
         assert!(module.versions.contains(&3));
@@ -696,6 +775,49 @@ mod tests {
                 .unwrap()
                 .parse::<i64>()
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn segmented_limits_require_opt_in_and_multiple_targets_keep_their_index() {
+        let mut input = network_request();
+        input["max_rows"] = json!(24576);
+        input["processes"] =
+            json!([{"pid":14,"creation_filetime":"10"},{"pid":21,"creation_filetime":"11"}]);
+        assert!(
+            serde_json::from_value::<Request>(input.clone())
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+        for invalid in [json!(null), json!("unlimited")] {
+            input["buffering"] = invalid;
+            assert!(serde_json::from_value::<Request>(input.clone()).is_err());
+        }
+        input["buffering"] = json!("segmented");
+        let request = serde_json::from_value::<Request>(input.clone()).unwrap();
+        assert_eq!(
+            request.plan().unwrap()["max_retained_metadata_bytes"],
+            6 * 1024 * 1024
+        );
+        let observer = Observer {
+            request,
+            selection: std::sync::Arc::new(Selection {
+                groups: Vec::new(),
+                by_pid: HashMap::from([(14, 0), (21, 1)]),
+                threads: HashMap::new(),
+            }),
+            retained: Retained::new(1),
+        };
+        assert_eq!(observer.target_index(21), Some(1));
+        assert_eq!(observer.target_index(14), Some(0));
+        assert_eq!(observer.target_index(12), None);
+        input["max_rows"] = json!(24577);
+        assert!(
+            serde_json::from_value::<Request>(input)
+                .unwrap()
+                .validate()
+                .is_err()
         );
     }
 
@@ -882,3 +1004,7 @@ mod tests {
         assert!(bytes + retained.rows[0].data.len() > MAX_METADATA_BYTES);
     }
 }
+
+#[cfg(test)]
+#[path = "target_modules/burst_bench.rs"]
+mod burst_bench;

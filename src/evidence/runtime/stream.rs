@@ -151,22 +151,23 @@ pub(super) fn object<'a, T: Deserialize<'a>>(data: &'a [u8]) -> Option<T> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Event {
-    seq: Number,
-    qpc: Number,
-    tid: NonZeroU32,
-    event_id: u32,
+    pub seq: Number,
+    pub qpc: Number,
+    pub tid: NonZeroU32,
+    pub event_id: u32,
 }
-pub(super) fn event(data: &[u8]) -> Option<(Timing, NonZeroU32)> {
-    object::<Event>(data)?.project()
+pub(super) fn event(data: &[u8]) -> Option<Event> {
+    object::<Event>(data)?.validated()
 }
 impl Event {
-    pub(super) fn project(self) -> Option<(Timing, NonZeroU32)> {
+    pub(super) fn validated(self) -> Option<Self> {
+        (self.seq.0 != 0 && self.qpc.0 <= i64::MAX as u64).then_some(self)
+    }
+
+    pub(super) fn project(self) -> (Timing, NonZeroU32) {
         let e = self;
-        if e.seq.0 == 0 || e.qpc.0 > i64::MAX as u64 {
-            return None;
-        }
         // Never repeat the stream's PID and FILETIME in each stored entry.
-        Some((
+        (
             Timing {
                 seq: Decimal(e.seq.0),
                 qpc: Some(Decimal(e.qpc.0)),
@@ -176,7 +177,7 @@ impl Event {
                 event_id: Some(e.event_id),
             },
             e.tid,
-        ))
+        )
     }
 }
 
@@ -220,13 +221,13 @@ mod tests {
 
     #[test]
     fn named_rows_keep_wide_ticks_and_reject_ambiguous_encodings() {
-        let (time, tid) = event(
+        let row = event(
             br#"{"seq":"18446744073709551615","qpc":"9007199254740993","tid":7,"event_id":0}"#,
         )
         .unwrap();
-        assert_eq!(time.seq.0, u64::MAX);
-        assert_eq!(time.qpc.unwrap().0, 9_007_199_254_740_993);
-        assert_eq!(tid.get(), 7);
+        assert_eq!(row.seq.0, u64::MAX);
+        assert_eq!(row.qpc.0, 9_007_199_254_740_993);
+        assert_eq!(row.tid.get(), 7);
         for bad in [
             r#"["1","1",7,3]"#,
             r#"{"seq":1,"qpc":"3","tid":7,"event_id":9}"#,

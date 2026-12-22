@@ -7,8 +7,10 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Mutex;
+use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
 
 const FILE_MAGIC: &[u8; 8] = b"TSCSEG\x01\0";
 const FRAME_MAGIC: &[u8; 4] = b"TSFR";
@@ -81,6 +83,32 @@ impl FrameHeader {
         file.read_exact(buffer)?;
         if crc32fast::hash(buffer) != self.payload_crc {
             return Err(invalid_data("segment frame payload checksum mismatch"));
+        }
+        Ok(())
+    }
+
+    fn validate_rows(
+        self,
+        mut remaining: &[u8],
+        last_sequence: &mut Option<i64>,
+        mut visit: impl FnMut(RowRef<'_>),
+    ) -> io::Result<()> {
+        let mut min_qpc = i64::MAX;
+        let mut max_qpc = i64::MIN;
+        for _ in 0..self.rows {
+            let row = RowRef::read(&mut remaining)?;
+            if last_sequence.is_some_and(|prev| row.sequence <= prev) {
+                return Err(invalid_data("segment sequence is not strictly increasing"));
+            }
+            *last_sequence = Some(row.sequence);
+            min_qpc = min_qpc.min(row.qpc);
+            max_qpc = max_qpc.max(row.qpc);
+            visit(row);
+        }
+        if !remaining.is_empty() || min_qpc != self.min_qpc || max_qpc != self.max_qpc {
+            return Err(invalid_data(
+                "segment frame metadata does not match its rows",
+            ));
         }
         Ok(())
     }
@@ -164,15 +192,87 @@ pub struct SegmentStore {
     encoded: Vec<u8>,
 }
 
+/// A private, non-durable segment that can be replayed through its owning handle.
+pub(crate) struct ScratchSegments(SegmentStore);
+
+impl ScratchSegments {
+    pub(crate) fn create(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(path)?;
+        SegmentStore::initialize(file, false).map(Self)
+    }
+
+    pub(crate) fn append(&mut self, rows: &[Row]) -> io::Result<()> {
+        self.0.append_frame(rows, false)
+    }
+
+    pub(crate) fn replay(
+        &mut self,
+        mut visit: impl FnMut(&[Row]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let file = self
+            .0
+            .file
+            .get_mut()
+            .map_err(|_| io::Error::other("segment file lock poisoned"))?;
+        let end = self.0.verified_end;
+        if !self.0.writable || file.metadata()?.len() != end {
+            return Err(invalid_data(
+                "scratch segment does not match its written length",
+            ));
+        }
+        file.rewind()?;
+        read_file_magic(file)?;
+
+        let mut position = FILE_MAGIC.len() as u64;
+        let mut last_sequence = None;
+        let mut rows = Vec::new();
+        let mut payload = Vec::new();
+        while position < end {
+            if end - position < FRAME_HEADER_BYTES as u64 {
+                return Err(invalid_data(
+                    "scratch segment has an incomplete frame header",
+                ));
+            }
+            let header = FrameHeader::read(file)?;
+            let frame_len = (FRAME_HEADER_BYTES + header.bytes) as u64;
+            if frame_len > end - position {
+                return Err(invalid_data(
+                    "scratch segment has an incomplete frame payload",
+                ));
+            }
+            header.read_payload(file, &mut payload)?;
+            header.validate_rows(&payload, &mut last_sequence, |row| {
+                rows.push(row.into_row())
+            })?;
+            visit(&rows)?;
+            rows.clear();
+            position += frame_len;
+        }
+        Ok(())
+    }
+}
+
 impl SegmentStore {
     pub fn create(path: &Path) -> io::Result<Self> {
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .open(path)?;
+        Self::initialize(file, true)
+    }
+
+    fn initialize(mut file: File, durable: bool) -> io::Result<Self> {
         file.write_all(FILE_MAGIC)?;
-        file.sync_all()?;
+        if durable {
+            file.sync_all()?;
+        }
         Ok(Self {
             file: Mutex::new(file),
             verified_end: FILE_MAGIC.len() as u64,
@@ -189,11 +289,7 @@ impl SegmentStore {
     pub fn open(path: &Path) -> io::Result<Self> {
         let mut file = File::open(path)?;
         let len = file.metadata()?.len();
-        let mut magic = [0; FILE_MAGIC.len()];
-        file.read_exact(&mut magic)?;
-        if &magic != FILE_MAGIC {
-            return Err(invalid_data("unsupported segment file header"));
-        }
+        read_file_magic(&mut file)?;
         let mut verified_end = FILE_MAGIC.len() as u64;
         let mut last_sequence = None;
         let mut buffer = Vec::new();
@@ -204,23 +300,7 @@ impl SegmentStore {
                 break;
             }
             header.read_payload(&mut file, &mut buffer)?;
-            let mut remaining = buffer.as_slice();
-            let mut min_qpc = i64::MAX;
-            let mut max_qpc = i64::MIN;
-            for _ in 0..header.rows {
-                let row = RowRef::read(&mut remaining)?;
-                if last_sequence.is_some_and(|prev| row.sequence <= prev) {
-                    return Err(invalid_data("segment sequence is not strictly increasing"));
-                }
-                last_sequence = Some(row.sequence);
-                min_qpc = min_qpc.min(row.qpc);
-                max_qpc = max_qpc.max(row.qpc);
-            }
-            if !remaining.is_empty() || min_qpc != header.min_qpc || max_qpc != header.max_qpc {
-                return Err(invalid_data(
-                    "segment frame metadata does not match its rows",
-                ));
-            }
+            header.validate_rows(&buffer, &mut last_sequence, |_| {})?;
             verified_end += frame_len;
         }
         Ok(Self {
@@ -236,10 +316,8 @@ impl SegmentStore {
     pub fn has_incomplete_tail(&self) -> bool {
         self.incomplete_tail
     }
-}
 
-impl Store for SegmentStore {
-    fn append(&mut self, rows: &[Row]) -> io::Result<()> {
+    fn append_frame(&mut self, rows: &[Row], durable: bool) -> io::Result<()> {
         if !self.writable {
             return Err(io::Error::other(
                 "segment is read-only or its writer failed",
@@ -298,11 +376,19 @@ impl Store for SegmentStore {
         self.writable = false;
         file.write_all(&header.encode())?;
         file.write_all(&self.encoded)?;
-        file.sync_all()?;
+        if durable {
+            file.sync_all()?;
+        }
         self.verified_end = end;
         self.last_sequence = last_sequence;
         self.writable = true;
         Ok(())
+    }
+}
+
+impl Store for SegmentStore {
+    fn append(&mut self, rows: &[Row]) -> io::Result<()> {
+        self.append_frame(rows, true)
     }
 
     fn query(&self, window: &Window) -> io::Result<Vec<Row>> {
@@ -360,6 +446,15 @@ impl Store for SegmentStore {
     }
 }
 
+fn read_file_magic(file: &mut File) -> io::Result<()> {
+    let mut magic = [0; FILE_MAGIC.len()];
+    file.read_exact(&mut magic)?;
+    if &magic != FILE_MAGIC {
+        return Err(invalid_data("unsupported segment file header"));
+    }
+    Ok(())
+}
+
 fn fixed<const N: usize>(input: &mut &[u8]) -> io::Result<[u8; N]> {
     let (value, rest) = input
         .split_first_chunk()
@@ -382,4 +477,143 @@ fn invalid_data(message: &str) -> io::Error {
 
 fn invalid_input(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let target = std::env::var_os("CARGO_TARGET_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
+            let tick = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = target.join(format!("scratch-{}-{tick}-{serial}", std::process::id()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+
+    fn row(sequence: i64, qpc: i64) -> Row {
+        Row {
+            sequence,
+            qpc,
+            process_id: 7,
+            kind: "fixture".into(),
+            data: vec![1, 2, 3],
+        }
+    }
+
+    #[test]
+    fn scratch_replays_frames_and_deletes_only_its_own_file() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("cache.segments");
+        fs::write(&path, b"existing").unwrap();
+        assert!(ScratchSegments::create(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"existing");
+        fs::remove_file(&path).unwrap();
+
+        let mut scratch = ScratchSegments::create(&path).unwrap();
+        assert!(File::open(&path).is_err());
+        scratch
+            .replay(|_| panic!("an empty file has no frames"))
+            .unwrap();
+        let first = [row(1, 100), row(2, 25)];
+        let second = [row(4, 50)];
+        scratch.append(&first).unwrap();
+        assert_eq!(
+            scratch.append(&first).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            scratch
+                .replay(|_| Err(io::Error::other("stop")))
+                .unwrap_err()
+                .to_string(),
+            "stop"
+        );
+        scratch.append(&second).unwrap();
+        for _ in 0..2 {
+            let mut expected = [first.as_slice(), second.as_slice()].into_iter();
+            scratch
+                .replay(|rows| {
+                    assert_eq!(rows, expected.next().unwrap());
+                    Ok(())
+                })
+                .unwrap();
+            assert!(expected.next().is_none());
+        }
+        drop(scratch);
+        assert!(!path.try_exists().unwrap());
+    }
+
+    #[test]
+    fn scratch_rejects_corrupt_frames_and_whole_frame_loss() {
+        let fixture = Fixture::new();
+        let mut scratch = ScratchSegments::create(&fixture.0.join("cache.segments")).unwrap();
+        scratch.append(&[row(1, 9)]).unwrap();
+        let second_start = scratch.0.verified_end;
+        scratch.append(&[row(2, 4)]).unwrap();
+        let end = scratch.0.verified_end;
+
+        let file = scratch.0.file.get_mut().unwrap();
+        file.seek(SeekFrom::Start(end - 1)).unwrap();
+        file.write_all(&[0]).unwrap();
+        assert_eq!(
+            scratch.replay(|_| Ok(())).unwrap_err().to_string(),
+            "segment frame payload checksum mismatch"
+        );
+
+        let file = scratch.0.file.get_mut().unwrap();
+        file.seek(SeekFrom::Start(second_start)).unwrap();
+        let mut header = FrameHeader::read(file).unwrap();
+        let mut payload = vec![0; header.bytes];
+        file.read_exact(&mut payload).unwrap();
+        payload[..8].copy_from_slice(&1_i64.to_le_bytes());
+        header.payload_crc = crc32fast::hash(&payload);
+        file.seek(SeekFrom::Start(second_start)).unwrap();
+        file.write_all(&header.encode()).unwrap();
+        file.write_all(&payload).unwrap();
+        let mut frames = 0;
+        let error = scratch
+            .replay(|_| {
+                frames += 1;
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "segment sequence is not strictly increasing"
+        );
+        assert_eq!(frames, 1);
+
+        for length in [end + 1, end - 1, second_start] {
+            scratch.0.file.get_mut().unwrap().set_len(length).unwrap();
+            assert_eq!(
+                scratch
+                    .replay(|_| panic!("invalid length is rejected before replay"))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
 }
