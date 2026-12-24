@@ -23,7 +23,13 @@ pub(super) const SOURCE: Seal = Seal {
     max_bytes: super::MAX_INPUT + MAX_MANIFEST_BYTES + 1,
 };
 
-pub(super) struct Seal {
+pub(in crate::evidence) const SESSION: Seal = Seal {
+    kind: "session",
+    filename: "session.json",
+    max_bytes: MAX_MANIFEST_BYTES,
+};
+
+pub(in crate::evidence) struct Seal {
     kind: &'static str,
     filename: &'static str,
     max_bytes: u64,

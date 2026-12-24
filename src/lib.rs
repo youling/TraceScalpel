@@ -1,3 +1,4 @@
+mod capabilities;
 mod etw;
 mod event_log;
 mod evidence;
@@ -16,6 +17,32 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 
 pub use startup::capture_preflight;
+
+#[cfg(feature = "service")]
+pub fn service_record(request_json: &str) -> io::Result<Value> {
+    startup::capture_preflight()?;
+    let request: evidence::TargetRecordRequest = serde_json::from_str(request_json)?;
+    let plan = request.capture.plan()?;
+    if plan["processes"].as_array().map(Vec::len) != Some(1)
+        || !plan["modules"].as_array().is_some_and(|modules| {
+            !modules.is_empty()
+                && modules.iter().all(|m| {
+                    matches!(
+                        m["id"].as_str(),
+                        Some("windows.etw.tcp" | "windows.etw.udp")
+                    )
+                })
+        })
+        || plan["seconds"].as_u64().is_none_or(|n| n > 60)
+        || plan["max_rows"].as_u64().is_none_or(|n| n > 8192)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "service scope rejected",
+        ));
+    }
+    evidence::record_target(request)
+}
 
 // Bound memory use even when a peer sends a line without a newline.
 const MAX_LINE_BYTES: usize = 64 * 1024;
@@ -222,7 +249,9 @@ fn handle(
                     "camera.capture_status", "camera.mark", "camera.stop_capture",
                     "camera.probe_event_log", "camera.query_event_log", "camera.recheck_event_log",
                     "camera.plan_runtime_import", "camera.import_runtime", "camera.query_timeline",
-                    "camera.seal_source", "camera.verify_source", "camera.query_source"
+                    "camera.seal_source", "camera.verify_source", "camera.query_source",
+                    "camera.pause_capture", "camera.resume_capture", "camera.query_session",
+                    "camera.observation_receipt", "camera.align_clocks"
                 ][..] },
                 "storage_backends": if survey_only { &[][..] } else { &["sqlite", "segments", "redb"][..] },
                 "fixture_sources": if survey_only { &[][..] } else { &["fixture_self_report", "etw_owned"][..] },
@@ -244,9 +273,11 @@ fn handle(
                     "visibility_measurement_option": "measure_visibility",
                     "source": "etw_target"
                 })),
-                "observation_sessions": (!survey_only).then(|| json!({
+                "observation_contract": (!survey_only).then(capabilities::contract),
+        "observation_sessions": (!survey_only).then(|| json!({
                     "requires_elevation": true,
                     "max_active_per_connection": 1,
+        "max_segments": observation::MAX_SEGMENTS, "max_seconds_per_segment": 60, "pause_resume": true,
                     "max_markers_per_session": observation::MAX_MARKERS,
                     "marker_range_query": true
                 })),
@@ -287,7 +318,12 @@ fn handle(
             | "camera.query_timeline"
             | "camera.seal_source"
             | "camera.verify_source"
-            | "camera.query_source",
+            | "camera.query_source"
+            | "camera.pause_capture"
+            | "camera.resume_capture"
+            | "camera.query_session"
+            | "camera.observation_receipt"
+            | "camera.align_clocks",
             _,
         ) if !respond => {
             return None;
@@ -308,6 +344,21 @@ fn handle(
         ("camera.query_source", _) => {
             evidence_response(id, object.get("params"), runtime::source::query)
         }
+        ("camera.observation_receipt", _) => {
+            evidence_response(id, object.get("params"), evidence::receipt::read)
+        }
+        ("camera.query_session", _) => {
+            evidence_response(id, object.get("params"), evidence::session::query)
+        }
+        ("camera.align_clocks", _) => {
+            evidence_response(id, object.get("params"), evidence::calibration::align)
+        }
+        ("camera.pause_capture", _) => evidence_response(id, object.get("params"), |request| {
+            observations.pause(request)
+        }),
+        ("camera.resume_capture", _) => evidence_response(id, object.get("params"), |request| {
+            observations.resume(request)
+        }),
         ("camera.record_fixture", _) => {
             evidence_response(id, object.get("params"), evidence::record)
         }
@@ -353,6 +404,7 @@ fn handle(
             |request: evidence::TargetRecordRequest| {
                 let mut plan = request.capture.plan()?;
                 plan["backend"] = json!(request.backend);
+                capabilities::annotate(&mut plan);
                 Ok(plan)
             },
         ),

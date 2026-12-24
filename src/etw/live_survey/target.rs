@@ -31,7 +31,7 @@ const MAX_METADATA_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const ROW_SCOPE: &str = "selected_target_process_instances";
 pub(crate) const LOSS_SCOPE: &str = "etw_session";
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(try_from = "WireRequest")]
 pub(crate) struct Request {
     seconds: u16,

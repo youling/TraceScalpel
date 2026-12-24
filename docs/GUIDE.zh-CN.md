@@ -2,17 +2,22 @@
 
 [English](GUIDE.md) · [项目首页](../README.zh-CN.md) · [Agent API](AGENT-API.md)
 
-请在 **Windows x64、PowerShell 7、普通账号** 下按顺序执行这五段命令，保持同一个终端。你将解压 v0.7.0 试用版，封存三条模拟事件，用新进程核验和翻页，再检查一份录制计划。样例无需联网、提权、启动 ETW、安装 Python 或运行目标程序。
+[0.8 · 观测回执、会话与独立授权服务](V08.md)
+
+请在 **Windows x64、PowerShell 7、普通账号** 下按顺序执行这五段命令，保持同一个终端。你将解压 v0.8.0 试用版，封存三条模拟事件，用新进程核验和翻页，再检查一份录制计划。样例无需联网、提权、启动 ETW、安装 Python 或运行目标程序。
 
 ## 1. 核验下载
 
-把 [ZIP](https://github.com/youling/TraceScalpel/releases/download/v0.7.0/TraceScalpel-0.7.0-windows-x64-54ecbc364ad0.zip) 和[校验文件](https://github.com/youling/TraceScalpel/releases/download/v0.7.0/TraceScalpel-0.7.0-windows-x64-54ecbc364ad0.zip.sha256) 放在同一目录，在该目录打开 PowerShell。命令先核对发行摘要，再逐个校验包内文件，并在个人目录下新建独立工作目录。请记下输出的路径。
+从 [0.8.0 发行页](https://github.com/youling/TraceScalpel/releases/tag/v0.8.0) 下载便携 ZIP 和同名 .sha256，放在空目录。准备独立可信的发行摘要，打开 PowerShell。服务包单独提供。
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-$name = 'TraceScalpel-0.7.0-windows-x64-54ecbc364ad0.zip'
-$zip = (Get-Item -LiteralPath $name).FullName
-$expected = '0f88c96a7033ccf2cc1a0ee8652bb950c1ed710d88f6ab20f6c5e8debf3ca8fc'
+$files = @(Get-ChildItem -File -Filter 'TraceScalpel-0.8.0-windows-x64-*.zip')
+if ($files.Count -ne 1) { throw 'Expected one portable archive' }
+$name = $files[0].Name
+$zip = $files[0].FullName
+$expected = (Read-Host 'Trusted portable ZIP SHA-256').Trim()
+if ($expected -notmatch '^[0-9A-Fa-f]{64}$') { throw 'Invalid digest' }
 $pair = (Get-Content -LiteralPath "$zip.sha256" -Raw).Trim() -split '\s+', 2
 if ($pair[1] -cne $name -or $pair[0] -ne $expected -or
     (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) {
@@ -48,7 +53,7 @@ function Invoke-TraceScalpelExample([string]$Method, [hashtable]$Params = @{}) {
     $reply.result
 }
 $cap = Invoke-TraceScalpelExample 'camera.capabilities'
-if ($cap.version -ne '0.7.0' -or $cap.runtime.token_elevated -ne $false -or
+if ($cap.version -ne '0.8.0' -or $cap.runtime.token_elevated -ne $false -or
     $cap.offline_source.adapters -notcontains 'runtime.events.v1') {
     throw 'Check version, reader privileges and adapters'
 }
@@ -57,7 +62,7 @@ $cap.runtime | Format-List
 $cap.methods.Count
 ```
 
-预期看到 **0.7.0**、**full**、**token_elevated = False** 和 **22** 个方法。能力清单只说明入口识别哪些请求，录制是否就绪还需单独确认。
+预期看到 **0.8.0**、**full**、**token_elevated = False** 和 **27** 个方法。能力清单只说明入口识别哪些请求，录制是否就绪还需单独确认。
 
 ## 3. 封存三条模拟事件
 

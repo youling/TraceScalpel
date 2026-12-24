@@ -1,6 +1,8 @@
 # TraceScalpel · 文档与图解 / Manuals and diagrams
 
-[简体中文首页](../README.zh-CN.md) · [English home](../README.md) · [v0.7.0 Windows x64](https://github.com/youling/TraceScalpel/releases/tag/v0.7.0)
+[简体中文首页](../README.zh-CN.md) · [English home](../README.md) · [v0.8.0 Windows x64](https://github.com/youling/TraceScalpel/releases/tag/v0.8.0)
+
+[0.8 · Receipts, sessions and optional service](V08.md)
 
 第一次使用请从上手教程开始。它只处理模拟数据，最后一步仅做预检。
 
@@ -8,13 +10,14 @@ Start with the walkthrough. It uses synthetic data and ends with a plan, without
 
 | 简体中文 | English | 适用场景 / Use |
 |---|---|---|
+| [回执](RECEIPT.md) · [会话](SESSIONS.md) · [服务](SERVICE.md) | [Receipts](RECEIPT.md) · [Sessions](SESSIONS.md) · [Service](SERVICE.md) | 0.8 合同 / Contracts |
 | [上手教程](GUIDE.zh-CN.md) | [Walkthrough](GUIDE.md) | 核验包、封存和分页 / Verify, seal and page |
 | [发行与校验](WINDOWS-DISTRIBUTION.md) | [Windows distribution](WINDOWS-DISTRIBUTION.en.md) | 升级与故障处理 / Upgrade and recovery |
 | [架构图](ARCHITECTURE.md) | [Architecture diagrams](ARCHITECTURE.en.md) | 现场、独立源和附属时间线 / Live, standalone and attached evidence |
 | [动作交接](ACTION-HANDOFF.md) | [Action handoff](ACTION-HANDOFF.en.md) | 一次动作，两位读者 / Record once and verify independently |
 | [过滤与缓冲](FILTERING.md) | [Filtering and buffering](FILTERING.en.md) | 窗口、容量和丢失 / Bounds and loss |
 | [独立离线源](OFFLINE-SOURCE.md) | [Standalone sources](OFFLINE-SOURCE.en.md) | 无 ETW 父封存 / No parent capture required |
-| [Agent API](AGENT-API.md) | [Agent API](AGENT-API.en.md) | 22 个方法、权限与交接 / Methods, privileges and handoff |
+| [Agent API](AGENT-API.md) | [Agent API](AGENT-API.en.md) | 27 个方法、权限与交接 / Methods, privileges and handoff |
 
 ## 交接标识 / What to keep
 

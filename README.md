@@ -2,7 +2,9 @@
 
 **Windows event tracing and offline verification for AI agents.** Record a short action in an authorized application, then let another reader verify the evidence and replay the interval. Or start with a saved event file and skip recording entirely.
 
-**English** · [简体中文](README.zh-CN.md)　|　[Windows x64 trial · v0.7.0](https://github.com/youling/TraceScalpel/releases/tag/v0.7.0) · [First run](docs/GUIDE.md) · [22 API methods](docs/AGENT-API.en.md) · [Architecture](docs/ARCHITECTURE.en.md)
+[0.8 · Receipts, sessions and optional service](docs/V08.md)
+
+**English** · [简体中文](README.zh-CN.md)　|　[Windows x64 trial · v0.8.0](https://github.com/youling/TraceScalpel/releases/tag/v0.8.0) · [First run](docs/GUIDE.md) · [27 API methods](docs/AGENT-API.en.md) · [Architecture](docs/ARCHITECTURE.en.md)
 
 ## Start with a file
 

@@ -1,5 +1,6 @@
 param(
     [string]$ArtifactDirectory,
+    [switch]$ServiceOnly,
     [switch]$Offline
 )
 
@@ -19,11 +20,18 @@ Push-Location -LiteralPath $project
 try {
     if (git status --porcelain) { throw 'Build the package from a clean checkout.' }
     $commit = git rev-parse HEAD
+    $exeNames = @('tracescalpel.exe','tracescalpel-capture.exe')
+    $product = 'TraceScalpel'
+    if ($ServiceOnly) {
+        $product = 'TraceScalpel-Service'
+        $cargoOptions += @('--features','service')
+        $exeNames = @('tracescalpel-service.exe')
+    }
     $metadata = cargo metadata @cargoOptions --format-version 1 --filter-platform $platform | ConvertFrom-Json
     $workspace = $metadata.packages | Where-Object id -eq $metadata.resolve.root
     if (!$ArtifactDirectory) { $ArtifactDirectory = Join-Path $metadata.target_directory 'dist' }
     $destination = [IO.Directory]::CreateDirectory($ArtifactDirectory).FullName
-    $name = "TraceScalpel-$($workspace.version)-windows-x64-$($commit.Substring(0, 12))"
+    $name = "$product-$($workspace.version)-windows-x64-$($commit.Substring(0, 12))"
     $zip = Join-Path $destination "$name.zip"
     $hashFile = "$zip.sha256"
     $stage = Join-Path $destination "$name-stage"
@@ -32,7 +40,9 @@ try {
         if (Test-Path -LiteralPath $path) { throw "Package path already exists: $path" }
     }
 
-    cargo build @cargoOptions --config $compilerOptions --target $platform --release --bins | Out-Host
+    $selection = @('--bins')
+    if ($ServiceOnly) { $selection = @('--bin','tracescalpel-service') }
+    cargo build @cargoOptions --config $compilerOptions --target $platform --release @selection | Out-Host
     $output = Join-Path $metadata.target_directory "$platform/release"
     [IO.Directory]::CreateDirectory($stage) | Out-Null
     $documents = [IO.Directory]::CreateDirectory((Join-Path $stage 'docs')).FullName
@@ -40,6 +50,7 @@ try {
         Copy-Item -LiteralPath $file -Destination $stage
     }
     $manuals = @(
+        'V08.md', 'SESSIONS.md', 'RECEIPT.md', 'SERVICE.md'
         'ACTION-HANDOFF.en.md', 'ACTION-HANDOFF.md', 'AGENT-API.en.md'
         'AGENT-API.md', 'ARCHITECTURE.en.md', 'ARCHITECTURE.md'
         'BURST-STORAGE.md', 'EVENT-LOG-RECONNAISSANCE.md', 'FILTERING.en.md'
@@ -61,13 +72,17 @@ try {
     }
     $validation = [IO.Directory]::CreateDirectory((Join-Path $stage 'validation')).FullName
     Copy-Item -LiteralPath 'validation/anchor_report.py' -Destination $validation
-    Copy-Item -LiteralPath 'release/tracescalpel-action.ps1' -Destination $stage
+    if ($ServiceOnly) {
+        Copy-Item -LiteralPath 'release/service' -Destination $stage -Recurse
+    } else {
+        Copy-Item -LiteralPath 'release/tracescalpel-action.ps1' -Destination $stage
+    }
 
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
     $dumpbin = & $vswhere -latest -products '*' -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' |
         Select-Object -First 1
     if (!$dumpbin) { throw 'The MSVC x64 dumpbin tool is required for the import receipt.' }
-    $binaries = foreach ($nameOfExe in @('tracescalpel.exe', 'tracescalpel-capture.exe')) {
+    $binaries = foreach ($nameOfExe in $exeNames) {
         $source = Join-Path $output $nameOfExe
         $imports = @(& $dumpbin /nologo /dependents $source | ForEach-Object {
             if ($_ -match '^\s{4}([^\s]+\.dll)\s*$') { $Matches[1] }
@@ -112,7 +127,7 @@ try {
         rust = @(rustc --version --verbose)
         cargo_lock_sha256 = File-Digest (Join-Path $stage 'Cargo.lock')
         static_c_runtime_requested = $true
-        binaries = $binaries
+        binaries = @($binaries)
         cargo_dependencies = $dependencies
         sqlite = @{version = $sqliteRelease; upstream_notice = 'https://sqlite.org/copyright.html'}
     }

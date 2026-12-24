@@ -1,7 +1,9 @@
 //! Offline timing imports are independent of ETW collection and of the original seal.
 mod adapter;
 mod archive;
+pub(super) use archive::SESSION;
 mod clock;
+pub(super) use clock::Calibration;
 mod observation;
 pub(super) use observation::conflict;
 use observation::{Diagnostics, Observation};

@@ -1,6 +1,6 @@
 [package]
 name = "tracescalpel"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 default-run = "tracescalpel"
 description = "Headless Windows tracing for AI agents"
@@ -12,6 +12,14 @@ name = "tracescalpel-capture"
 path = "src/bin/tracescalpel-capture.rs"
 test = false
 bench = false
+
+[features]
+service = ["windows-sys/Win32_System_Services"]
+
+[[bin]]
+name = "tracescalpel-service"
+path = "src/bin/tracescalpel-service.rs"
+required-features = ["service"]
 
 [dependencies]
 crc32fast = "=1.5.1"

@@ -2,7 +2,9 @@
 
 **面向 AI Agent 的 Windows 软件高速摄影机。** 在获准的应用中记录一次短时动作，由另一位读者核验封存、回放区间。手里已有事件文件时，也可以直接离线复核。
 
-[English](README.md) · **简体中文**　|　[Windows x64 试用版 · v0.7.0](https://github.com/youling/TraceScalpel/releases/tag/v0.7.0) · [上手教程](docs/GUIDE.zh-CN.md) · [22 个 API 方法](docs/AGENT-API.md) · [架构图](docs/ARCHITECTURE.md)
+[0.8 · 观测回执、会话与独立授权服务](docs/V08.md)
+
+[English](README.md) · **简体中文**　|　[Windows x64 试用版 · v0.8.0](https://github.com/youling/TraceScalpel/releases/tag/v0.8.0) · [上手教程](docs/GUIDE.zh-CN.md) · [27 个 API 方法](docs/AGENT-API.md) · [架构图](docs/ARCHITECTURE.md)
 
 ## 从一份文件开始
 
