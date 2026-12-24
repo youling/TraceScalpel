@@ -250,7 +250,8 @@ fn handle(
                     "camera.probe_event_log", "camera.query_event_log", "camera.recheck_event_log",
                     "camera.plan_runtime_import", "camera.import_runtime", "camera.query_timeline",
                     "camera.seal_source", "camera.verify_source", "camera.query_source",
-        "camera.pause_capture","camera.resume_capture","camera.query_session","camera.observation_receipt","camera.align_clocks"
+                    "camera.pause_capture", "camera.resume_capture", "camera.query_session",
+                    "camera.observation_receipt", "camera.align_clocks"
                 ][..] },
                 "storage_backends": if survey_only { &[][..] } else { &["sqlite", "segments", "redb"][..] },
                 "fixture_sources": if survey_only { &[][..] } else { &["fixture_self_report", "etw_owned"][..] },

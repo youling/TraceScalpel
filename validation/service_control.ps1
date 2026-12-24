@@ -24,6 +24,7 @@ foreach ($script in 'Provision.ps1','Remove.ps1') {
 }
 $sc = Join-Path ([Environment]::SystemDirectory) 'sc.exe'
 $receipt = Get-Content -LiteralPath (Join-Path $package 'package.json') -Raw | ConvertFrom-Json
+if ($receipt.binaries -isnot [array]) { throw 'Binary inventory must be an array.' }
 $images = @($receipt.binaries)
 if ($images.Count -ne 1 -or $images[0].file -cne 'tracescalpel-service.exe') {
     throw 'Expected the separate service package.'
@@ -110,14 +111,25 @@ try {
         }
 
         Test-StandardCaller $sc @('query', $job.Name)
+        $checkPath = Join-Path $job.ResultRoot 'check-reader.ps1'
         $check = {
+            param($ExpectedSid, $SourcePath, $ExpectedHash, $AuditPath)
             $ErrorActionPreference = 'Stop'
             $id = [Security.Principal.WindowsIdentity]::GetCurrent()
-            if ($id.User.Value -ne 'EXPECTEDSID' -or [Security.Principal.WindowsPrincipal]::new($id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 81 }
-            if ((Get-FileHash -LiteralPath 'EXPECTEDFILE').Hash -ne 'EXPECTEDHASH') { exit 82 }
-            try { [IO.File]::ReadAllBytes('PRIVATEFILE') | Out-Null; exit 83 } catch [UnauthorizedAccessException] {}
-        }.ToString().Replace('EXPECTEDSID', $reader.Value).Replace('EXPECTEDFILE', $source).Replace('EXPECTEDHASH', $sealed.retained_metadata.sha256).Replace('PRIVATEFILE', $audit)
-        Test-StandardCaller (Join-Path $PSHOME 'pwsh.exe') @('-NoProfile','-NonInteractive','-Command',('"' + $check + '"'))
+            if ($id.User.Value -ne $ExpectedSid -or [Security.Principal.WindowsPrincipal]::new($id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 81 }
+            try {
+                $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($SourcePath)))
+            } catch { exit 84 }
+            if ($digest -ne $ExpectedHash) { exit 82 }
+            try { [IO.File]::ReadAllBytes($AuditPath) | Out-Null; exit 83 }
+            catch [UnauthorizedAccessException] { exit 0 }
+            catch { exit 85 }
+        }
+        $check.ToString() | Set-Content -LiteralPath $checkPath -Encoding utf8NoBOM
+        Test-StandardCaller (Join-Path $PSHOME 'pwsh.exe') @(
+            '-NoProfile','-NonInteractive','-File',('"' + $checkPath + '"'),$reader.Value,
+            ('"' + $source + '"'),$sealed.retained_metadata.sha256,('"' + $audit + '"')
+        )
         $prior = (Get-FileHash -LiteralPath $audit).Hash
         & $sc start $job.Name | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'SCM restart request failed before claim check.' }

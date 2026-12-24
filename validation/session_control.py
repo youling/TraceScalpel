@@ -173,7 +173,22 @@ def verify(reader, paused, sealed, failed, target):
     gap, = result["gaps"]
     assert gap["start_qpc"] == paused["stop_qpc"]
     assert gap["end_qpc"] == sealed["ready_qpc"]
-    assert not query(sealed, qpc_start=gap["start_qpc"], qpc_end=gap["end_qpc"])["events"]
+    empty = query(sealed, qpc_start=gap["start_qpc"], qpc_end=gap["end_qpc"])
+    assert not empty["events"] and empty["coverage"] == "partial"
+    page_cursor = query(sealed, limit=1)["next_cursor"]
+    assert page_cursor
+    for invalid in ({"session_id": paused["session_id"]},
+                    {"session_id": sealed["session_id"], "qpc_end": gap["start_qpc"]}):
+        rpc(reader, "query_session", {**invalid, "cursor": page_cursor}, expect_error=True)
+    for segment in result["segments"]:
+        source, = rpc(reader, "observation_receipt", {
+            "capture_id": segment["capture_id"], "qpc_start": segment["ready_qpc"],
+            "qpc_end": segment["stop_qpc"],
+        })["sources"]
+        assert source["bounds"]["ready_qpc"] == segment["ready_qpc"]
+        assert source["loss"]["queue_dropped"] == 0
+        assert source["provenance"]["segment_index"] == segment["segment_index"]
+        assert source["rows"]["in_window"] > 0 and source["outside_scope"] is False
     cursor = None
     seen = set()
     for _ in range(150):

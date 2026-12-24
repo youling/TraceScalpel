@@ -127,7 +127,7 @@ try {
         rust = @(rustc --version --verbose)
         cargo_lock_sha256 = File-Digest (Join-Path $stage 'Cargo.lock')
         static_c_runtime_requested = $true
-        binaries = $binaries
+        binaries = @($binaries)
         cargo_dependencies = $dependencies
         sqlite = @{version = $sqliteRelease; upstream_notice = 'https://sqlite.org/copyright.html'}
     }
