@@ -92,5 +92,5 @@ Remove from the administrator shell when finished or revoking an unused grant. R
 - 服务以独立 LocalSystem 进程运行，仅列入上述两项特权。该身份本身仍有高权限。信任管理员和 SYSTEM，须保护父目录、脚本、程序、账户、服务注册和主机。
 - [Service rights](https://learn.microsoft.com/en-us/windows/win32/services/service-security-and-access-rights) for the designated SID are start and query status (0x14). The NETWORK SID is denied on service and files. This does not exclude interactive sessions such as RDP, restrict outbound traffic, or prevent repeated launches that fail the claim. Revoke promptly. Readers can copy results or interfere through read locks.
 - 指定 SID 仅获服务启动和查询状态权限。服务与文件均拒绝 NETWORK 身份，仍需单独管理远程交互登录、出站网络、重复空启动和读锁干扰。读者可复制结果，应及时撤销授权。
-- Offline tests use a fake recorder. The disposable CI control in the repository (`validation/service_control.ps1`) targets only its own process and checks ACLs, UDP metadata and replay refusal with an administrator token. A separate ordinary user requires independent acceptance.
-- 离线测试使用模拟录制。临时 CI 仅选择自身进程，用管理员令牌检查权限描述符、UDP 元数据和重复领取拒绝。普通账户实际触发及读回须独立验收。
+- Offline tests use a fake recorder. The disposable CI control in the repository (`validation/service_control.ps1`) targets only its own process and uses an ephemeral standard local account for start, status, digest readback and private audit denial. An administrator also checks the ACLs, UDP metadata and replay refusal. The test removes the account on exit. Site policies still need independent qualification.
+- 离线测试使用模拟录制。临时 CI 仅选择自身进程，用临时普通本地账户验证启动、查询状态、读回摘要及私有审计拒绝，管理员核验权限描述符、UDP 元数据和重复领取拒绝。测试结束移除临时账户。实际工作站的策略仍需单独验收。
