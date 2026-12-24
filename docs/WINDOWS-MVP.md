@@ -3,17 +3,17 @@
 同一程序提供自有负载自报告、进程内私有 ETL、持久化和封存查询。原生 ETL 在 Windows 内置的私有会话记录自有 provider 的 64 条编号标记，停采后从 ETL 回读。传感器范围为此 provider 与进程，系统 IPC、文件、磁盘和网络 provider 的实测归入 [#3](https://github.com/youling/TraceScalpel/issues/3)。[Windows 私有会话](https://learn.microsoft.com/en-us/windows/win32/etw/configuring-and-starting-a-private-logger-session)
 
 ```mermaid
-flowchart LR
-  Fixture["自有文件、管道、回环负载"] --> JSON["自报告原件"]
-  Provider["自有 ETW provider"] --> ETL["私有 ETL 原件"]
-  ETL --> Decode["回读和校验"]
-  JSON --> Batch["共用证据记录"]
+flowchart TD
+  Fixture["自有文件、管道、回环负载<br/>Owned file, pipe and loopback"] --> JSON["自报告原件<br/>Self-report"]
+  Provider["自有 ETW provider<br/>Owned provider"] --> ETL["私有 ETL 原件<br/>Private ETL"]
+  ETL --> Decode["回读和校验<br/>Replay and verify"]
+  JSON --> Batch["共用证据记录<br/>Common evidence rows"]
   Decode --> Batch
-  Batch --> Store["SQLite WAL / 追加段 / redb"]
-  Store --> Seal["封存清单"]
+  Batch --> Store["SQLite WAL / 追加段 / redb<br/>SQLite WAL / segments / redb"]
+  Store --> Seal["封存清单<br/>Manifest"]
   JSON --> Seal
   ETL --> Seal
-  Seal --> Query["验证原件、分页查询"]
+  Seal --> Query["验证原件、分页查询<br/>Verify and page results"]
 ```
 
 ## 调用
@@ -97,13 +97,13 @@ cargo test --release --locked measure_owned_etw_and_clock_calls -- --ignored --n
 ```
 
 ```mermaid
-flowchart LR
-    request["明确的整机窗口和进程实例"] --> collect["Windows 实时 ETW 会话"]
-    collect --> classify["事件类别与主体标识"]
-    classify --> aggregate["整机和进程组计数"]
-    request --> identities["固定的进程与初始线程实例"]
+flowchart TD
+    request["明确的整机窗口和进程实例<br/>System window and instances"] --> collect["Windows 实时 ETW 会话<br/>Live Windows ETW"]
+    collect --> classify["事件类别与主体标识<br/>Classify by event and owner"]
+    classify --> aggregate["整机和进程组计数<br/>System and group counts"]
+    request --> identities["固定的进程与初始线程实例<br/>Pin processes and initial threads"]
     identities --> aggregate
-    aggregate --> summary["JSON 汇总"]
+    aggregate --> summary["JSON 汇总<br/>JSON summary"]
 ```
 
 ETW 会话负责原始 QPC 区间、内存缓冲和系统丢失计数。两次 UTC 锚点保留各自的 QPC 夹逼区间，排序和时间桶使用原始 QPC。事件归类使用文档确认的标识和字段。进程组归属使用来源的主体 PID，或使用启动前已核验并留有句柄的发起线程，覆盖率由报告注明。在窗口内新建的线程可能无法通过线程途径归属。整机分开报告来源未分类、主体未解析和已知主体不在目标组的计数。来源数为零时保留 `unobserved`，通过独立正控判断传感器是否可用。 [ETW 事件类别和缓冲配置](https://learn.microsoft.com/en-us/windows/win32/etw/event-trace-properties) · [磁盘发起线程字段](https://learn.microsoft.com/en-us/windows/win32/etw/diskio-typegroup1)

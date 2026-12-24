@@ -75,16 +75,16 @@
 下图为推导图。实线为现有路径，虚线为互相独立的候选实验。图中没有已上线的联合封存。
 
 ```mermaid
-flowchart LR
-    A["本机日志通道"] --> B["按 UTC 回查"]
-    B --> C["三字段与覆盖回执"]
-    E["ETW 录制与校准"] --> F["封存与独立读回"]
-    C -.-> G["先对照时间区间与迟到记录"]
+flowchart TD
+    A["本机日志通道<br/>Local log channel"] --> B["按 UTC 回查<br/>Query by UTC"]
+    B --> C["三字段与覆盖回执<br/>Three fields and coverage"]
+    E["ETW 录制与校准<br/>ETW capture and calibration"] --> F["封存与独立读回<br/>Seal and replay"]
+    C -.-> G["先对照时间区间与迟到记录<br/>Compare windows and late events"]
     F -.-> G
-    A -.-> H["必要时试短时拉取订阅"]
-    H -.-> I["每来源连续可复验的位置"]
+    A -.-> H["必要时试短时拉取订阅<br/>Optional short subscription trial"]
+    H -.-> I["每来源连续可复验的位置<br/>Per-source verified position"]
     F -.-> I
-    I -.-> J["有跨次需求才保存书签"]
+    I -.-> J["有跨次需求才保存书签<br/>Optional bookmark for next run"]
 ```
 
 ## 能推翻建议的实验

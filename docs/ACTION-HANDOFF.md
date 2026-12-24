@@ -1,6 +1,10 @@
 # 现场动作交接
 
+[English](ACTION-HANDOFF.en.md) · [上手教程](GUIDE.zh-CN.md)
+
 Windows x64 试用包提供 `tracescalpel-action.ps1`。使用 PowerShell 7，从试用包目录运行。它编排已有 Agent API，并输出普通账号可复验的交接回执。
+
+脚本默认在工作目录下使用 `evidence`，可以通过 `-EvidenceDirectory` 选择可写的私有目录。脚本使用 SQLite 和内存模式，保留上限 8,192 行，允许 5–60 秒。需要分段缓冲时请直接使用 [Agent API](AGENT-API.md#选择采集模块)。
 
 ## 从预检到封存
 

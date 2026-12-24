@@ -1,85 +1,62 @@
 # 架构与证据流
 
-实线表示已采纳的架构边界与证据流。虚线表示候选接入、对照或实测依赖。以下是设计，当前原型与验收入口见 [README](../README.md)。
+[English](ARCHITECTURE.en.md) · [项目首页](../README.zh-CN.md) · [使用教程](GUIDE.zh-CN.md)
+
+TraceScalpel v0.7.0 使用逐行 JSON-RPC。普通权限的 `tracescalpel.exe` 提供发现、规划、离线导入和封存读回。实时目标录制使用获授权的管理员入口 `tracescalpel-capture.exe`。部署方选择节点、校验制品、配置私有证据目录并管理权限和传输。 [Agent API 与舰队调用](AGENT-API.md) · [Windows x64 发行与校验](WINDOWS-DISTRIBUTION.md)
+
+## Windows 实时目标录制
 
 ```mermaid
 flowchart TD
-    human["Human 授权窗口"]
-    control["薄控制器<br/>发现、READY、触发、排空"]
-    etw["基座 ETW / WPR<br/>系统会话、缓冲与计数"]
-    oracle["Procmon 对照<br/>有界文件、注册表及进程行为"]
-    probe["窄 RuntimeProbeAdapter<br/>DynamoRIO 或 Frida 候选"]
-    source["目标专属来源<br/>厂商日志、文件和存储"]
-    raw["原件与 manifest<br/>出处、时钟、覆盖与丢失"]
-    wpa["WPA 复核 ETL"]
-    normalize["离线规范化<br/>事件信封与原始定位"]
-    analysis["Perfetto<br/>TrackEvent、SQL、时间线"]
-    rec["工头实测回执"]
-    decision["生产核心语言待决"]
-    reference["Stuttometer<br/>GPL 架构参照"]
-
-    human --> control
-    control --> etw
-    reference -.-> control
-    control -.-> probe
-    etw --> raw
-    etw --> wpa
-    source -.-> raw
-    probe -.-> raw
-    oracle -.-> raw
-    raw --> normalize
-    normalize --> analysis
-    raw -.-> rec
-    rec -.-> decision
+    plan["发现与规划"] --> start["启动 ETW 并确认 READY"]
+    start --> filter["窗口、模块与实例筛选"]
+    filter --> mem["默认内存"]
+    filter --> queue["可选分段队列"]
+    queue --> scratch["写线程与临时帧"]
+    mem --> drain["排空并裁剪截止点"]
+    scratch --> drain
+    drain --> files["写元数据、回执和索引"]
+    files --> seal["发布封存清单"]
+    seal --> read["普通权限核验与分页"]
 ```
 
-## 层与接口
+- **发现与归属。** `camera.capabilities` 列出构建时注册的模块和模式，`camera.plan_capture` 校验选择与预算。文件打开、模块加载、TCP 和 UDP 由同一 ETW 会话按选择启用、解码和筛选。目标实例用 PID 和创建 FILETIME 固定。模块与网络按事件主体 PID 归属，文件打开按启动时核验的线程归属。路径筛选使用目录组件边界。 [模块目录与计划](AGENT-API.md#选择采集模块) · [过滤与归属](FILTERING.md)
+- **就绪与截止。** `camera.start_capture` 返回 `observation_id`。状态依次为 `starting → recording → draining → sealing → sealed`，失败进入 `failed`。等待 `recording` 与 `ready_qpc` 后可用 `camera.mark` 打点。首次受理的 `camera.stop_capture` 固定排他截止 tick，未收到停止请求时使用原定截止点。无需录中交互时可用 `camera.record_target`。 [观察会话 API](AGENT-API.md#有标记的观察会话)
+- **缓冲与预算。** `capture.buffering` 默认为 `memory`，上限为 8,192 行和 2 MiB 累计详情。显式选 `segmented` 时上限为 24,576 行和 6 MiB 累计详情，使用有界队列、专用写线程和临时帧。两种模式都需要明确 `max_rows`。排空后按最终半开窗裁剪。分段缓冲的临时帧是录制中间产物，最终索引由独立的 `backend` 参数决定，可选 SQLite、二进制段或 redb。 [缓冲模式、计数与磁盘预算](FILTERING.md)
+- **封存边界。** 目标录制写入保留的 ETW 元数据 `source.jsonl`、ETW 回执和索引。元数据和索引完成、索引校验及摘要计算完成后，才以 `manifest.json` 发布封存。分段写入、回放或校验失败时，采集以失败结束。独立读者在有权读取证据目录时使用 `capture_id` 调用 `camera.verify_capture` 和 `camera.query_events`。事件定位保留来源摘要和序号。项目自有 fixture 可另行生成含原始私有 ETL 的封存。 [Windows 证据 MVP](WINDOWS-MVP.md) · [动作交接](ACTION-HANDOFF.md)
 
-| 层 | 裁决与待验证项 |
-| --- | --- |
-| Windows 基座 | ETW 管理缓冲和会话计数，WPR 提供原生 profile 与录制，WPA 复核 ETL。循环覆盖是保留语义，应从 ETW 丢失、消费者积压和导出错误分别计量。源端过滤要按 provider、OS 和 profile 验证。 [ETW 会话字段](https://learn.microsoft.com/en-us/windows/win32/etw/event-trace-properties) · [WPR 命令手册](https://learn.microsoft.com/en-us/windows-hardware/test/wpt/wpr-command-line-options) |
-| 控制面 | 工具驱动、权限/进程闭包、READY、trigger、drain、manifest。现有 Python 属于这类 glue，生产控制面与需要自有热路径的情况分别比较。节点内控制与查询以 [Agent API 合同](AGENT-API.md) 为入口。舰队运行器负责解析节点、校验权限和选择传输。 |
-| 架构参照 | Stuttometer 提供环形保留、触发前后窗口和时钟映射设计的参照。GPL 代码及构建物不引入本项目。 [上游许可](https://github.com/xdr0p/stuttometer/blob/1999d3c75d87c24b4b217110dbadcd08d5e38d22/LICENSE) |
-| 交叉验证 | Procmon 是文件/注册表/进程线程的 ground-truth oracle，限定其支持的事件和实际捕获配置。保留 PML，CSV 为派生。合成 fixture 的生成序号作为独立分母。 [Sysinternals Procmon](https://learn.microsoft.com/en-us/sysinternals/downloads/procmon) |
-| 可选运行时探针 | DynamoRIO/Frida 是 RuntimeProbeAdapter 候选。只有系统层和日志无法区分假设时，才按目标/version/覆盖选择一个有界传感器。具名记录附加开销、探针盲区和丢失；默认关闭。 [DynamoRIO 文档](https://dynamorio.org/page_drcachesim.html) · [Frida Stalker](https://frida.re/docs/stalker/) |
-| 分析与交换 | 以原始来源引用建立事件信封，保留时钟域与未知值，再派生 Perfetto TrackEvent/ClockSnapshot、SQL 与 UI。Python Trace Processor 客户端可承载离线查询与关联。 [Perfetto TrackEvent](https://perfetto.dev/docs/instrumentation/track-events) · [多时钟同步](https://perfetto.dev/docs/concepts/clock-sync) · [Python API](https://perfetto.dev/docs/analysis/trace-processor-python) |
+### 时间与覆盖
 
-## 一次录制的状态机
+ETW 使用原始整数 QPC、频率和 UTC 校准样本。读者可用 `[start, end)` 的显式 QPC 范围，或从同一封存取一对动作标记。也可从一条模块加载事件起步，保留锚点的封存 ID、来源摘要、序号和 QPC，再逐轮缩小前后窗口。摘要提供代表性定位和继续查询的入口。动作标记的 QPC 是请求受理时间。自有夹具将计数器刻度、源记时到采集器可见的延迟、动作到观测的偏差分别量测。跨域或误差区间相交时，事件先后保持未定。 [模块锚点与独立回读](MODULE-ANCHOR.md) · [Windows QPC](https://learn.microsoft.com/en-us/windows/win32/sysinfo/acquiring-high-resolution-time-stamps)
 
-在一次性事件之前验证权限、进程实例、采集配置、噪声、空间和时钟。为每个传感器记录就绪状态与未覆盖原因。START 请求、实际 READY、事件窗口、STOP 请求和 drain 分别记时。
+按回执判断所选实例、模块、实际窗口、筛选和覆盖。系统 ETW 丢失、队列丢弃、行或字节预算丢弃、截止点裁剪分别计数。读者可区分窗外、目标范围外、覆盖不完整和查询零命中。时间邻近与实例归属可以形成待验证的关系，动作因果和业务结果需要独立证据。 [过滤与回执字段](FILTERING.md) · [原生 ETW 验收](https://github.com/youling/TraceScalpel/issues/3)
+
+## 独立离线事件源
 
 ```mermaid
-flowchart LR
-    discovery["DISCOVERY"] --> preflight["PREFLIGHT"]
-    preflight --> arming["ARMING"]
-    arming --> baseline["BASELINE"]
-    baseline --> ready["READY"]
-    ready --> window["EVENT WINDOW"]
-    window --> drain["DRAIN"]
-    drain --> normalize["NORMALIZING"]
-    normalize --> final["COMPLETE / PARTIAL / FAILED"]
-    preflight -. 权限或资源不足 .-> final
-    baseline -. 必需传感器未就绪 .-> final
+flowchart TD
+    input["已保存的 v1 事件流"] --> validate["校验完整输入"]
+    validate --> source["发布 source_seal_id"]
+    source --> query["核验并按来源时钟分页"]
 ```
 
-**证据口径。** 用频率、启动域、校准样本区间与误差保存 QPC 原始 tick。同一数值或不确定区间相交时保留排序不确定。进程身份包含 host/boot/PID/开始证据，基线枚举无法区分 PID 复用时保留未知。文件 IO、页/WAL 变化、逻辑提交和业务含义分级。ETL/PML 或其他原件保留 hash 和稳定 locator，传感器各自记可用区间、计数与空缺，分析导出能反查到原件。 [QPC 时间戳](https://learn.microsoft.com/en-us/windows/win32/sysinfo/acquiring-high-resolution-time-stamps) · [SQLite WAL 格式](https://www.sqlite.org/fileformat2.html#walformat)
+`camera.seal_source` 接受 `runtime.events.v1` 和 `frida.events.v1`，在普通权限下校验输入，在私有目录内发布内容寻址的独立封存。封存文件为 `source-<sha256>/source.jsonl`，包含格式与适配器头以及原始输入字节。持有同一封存的读者使用 `camera.verify_source` 和 `camera.query_source`，可在原输入移走后按来源时钟分页并用原输入摘要及物理行号定位。该路径无需 ETW 父封存或实时会话。时钟对齐标为 `unattested`，来源覆盖的完整性为未知。回执分别报告已观察范围、序号缺口和声明的丢失。 [独立离线源](OFFLINE-SOURCE.md) · [v1 事件合同](RUNTIME-EVENT.md)
 
-**验收。** 按合成 [验证计划](VALIDATION.md) 对账，按 [原生 ETW 基线](https://github.com/youling/TraceScalpel/issues/3) 验证原件、覆盖、时钟和扰动。生产 Recorder 语言由同条件测量决定。
-
-## 采集模块
-
-参考 DSH 将可复用能力与按次组合配置分开的做法，调用方用 API 查询已注册模块，并在每次录制前提交模块和各自配置。现阶段模块随 Windows 构建发布。调用方可独立选择文件打开、模块加载、TCP 和 UDP。 [DSH 的 bundle 与 profile](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md) · [选择模块的 API](AGENT-API.md#选择采集模块)
+## 附属于 ETW 的离线时间线
 
 ```mermaid
-flowchart LR
-    Caller["用户 / Agent"] --> Plan["模块目录与录制计划"]
-    Plan --> Session["ETW 会话控制"]
-    Session --> Sources["选中的模块识别、归属和筛选"]
-    Sources --> Evidence["既有预算、封存与查询"]
+flowchart TD
+    parent["已有 ETW 封存"] --> attach["校验父封存与导入输入"]
+    saved["已保存的运行时记录"] --> attach
+    attach --> timeline["发布 timeline_id"]
+    timeline --> placed["merged 合并视图"]
+    timeline --> unplaced["unplaced 未放置视图"]
 ```
 
-- 模块声明稳定 ID、契约版本、配置、事件识别、归属和解码。注册项向目录、计划和回执提供同一份定义。
-- 同一 Windows ETW 适配器合并选中模块的原生标志并共用一个会话。启动、确认目标实例、时钟、停止和丢失统计由会话管理。
-- 录制生命周期管理 READY、标记及封存。存储读取证据行和来源回执，查询端消费封存。增加 ETW 事件时沿这一边界补注册项和覆盖验证。
+`camera.plan_runtime_import` 和 `camera.import_runtime` 读取原 ETW 封存和一份已保存记录，写入单独的派生时间线，并以父清单摘要绑定原封存。父封存保持原样。查询时保留父目录和时间线目录，读回会核验两者。逐事件 QPC 需要已核实的同机同次启动、频率和时钟域声明。同机旧诊断可以在校准条件成立时用 UTC 区间估算。已放置事件由 `camera.query_timeline` 的 `merged` 视图与 ETW 一起分页，未放置的来源行可在 `unplaced` 视图中按输入顺序读回。 [运行时导入、时间对齐与交接](RUNTIME-TIMELINE.md)
 
-UIA 等窗口来源的生命周期和权限可由独立适配器管理。接入时沿用模块目录和录制计划，并向同一次录制返回来源、时钟、实际覆盖和失效状态。外置模块的进程协议在首个外部来源验证时确定。 [插件架构调研与验收里程碑](PLUGIN-RECONNAISSANCE.md)
+## 验证与架构参考
+
+- 当前版本以项目自有夹具做动作和来源对账。WPR、WPA 与 Procmon 可用于独立对照，记录实际配置、覆盖与误差。 [验证计划](VALIDATION.md) · [WPR 命令手册](https://learn.microsoft.com/en-us/windows-hardware/test/wpt/wpr-command-line-options) · [Sysinternals Procmon](https://learn.microsoft.com/en-us/sysinternals/downloads/procmon)
+- UIA 等窗口来源及实时 DynamoRIO/Frida 探针仍属调研。离线数据适配器随构建发布。Perfetto 属于后续分析与交换参考。 [插件调研](PLUGIN-RECONNAISSANCE.md) · [DynamoRIO](https://dynamorio.org/page_drcachesim.html) · [Frida Stalker](https://frida.re/docs/stalker/) · [Perfetto 多时钟同步](https://perfetto.dev/docs/concepts/clock-sync)
+- 模块目录与按次配置的设计参考 DSH。环形保留和触发窗口的调研参考 Stuttometer，GPL 上游代码和构建物独立保管。 [DSH 的 bundle 与 profile](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md) · [Stuttometer 上游许可](https://github.com/xdr0p/stuttometer/blob/1999d3c75d87c24b4b217110dbadcd08d5e38d22/LICENSE) · [突发采集与存储调研](BURST-STORAGE.md)

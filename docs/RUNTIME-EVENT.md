@@ -1,5 +1,7 @@
 # Windows 通用运行时事件 v1
 
+0.7.0 起不依附 ETW 的单独读回请参见[独立离线源](OFFLINE-SOURCE.md)。下文的导入命令用于和已有 ETW 封存对照。
+
 从 0.6.0 起，普通权限进程可以导入已经保存的元数据。运行 `tracescalpel.exe`，在标准输入上逐行提交 JSON-RPC。先查询 `camera.capabilities` 的 `runtime_import.adapters`，检查目标 ID、`stream.schema` 和 `stream.row_definition`。仅导入离线文件。使用两个新入口均无须安装 Frida 或 Python。
 
 | 适配器 | 文件首行 | 后续每行 |

@@ -1,96 +1,57 @@
 # TraceScalpel
 
-High-precision Windows tracing for AI agents.
+**Windows event tracing and offline verification for AI agents.** Record a short action in an authorized application, then let another reader verify the evidence and replay the interval. Or start with a saved event file and skip recording entirely.
 
-Download the versioned Windows x64 package from [GitHub Releases](https://github.com/youling/TraceScalpel/releases).
-See the [Windows release and verification guide](docs/WINDOWS-DISTRIBUTION.md) for the checksum and Agent setup.
+**English** · [简体中文](README.zh-CN.md)　|　[Windows x64 trial · v0.7.0](https://github.com/youling/TraceScalpel/releases/tag/v0.7.0) · [First run](docs/GUIDE.md) · [22 API methods](docs/AGENT-API.en.md) · [Architecture](docs/ARCHITECTURE.en.md)
 
-## Windows prototype
+## Start with a file
 
-Use [bounded filtering](docs/FILTERING.md) for in-memory capture or opt into
-`capture.buffering = "segmented"` for larger short windows. To verify and page
-an existing v1 event stream without an ETW session, see
-[standalone offline sources](docs/OFFLINE-SOURCE.md).
+[Follow the five PowerShell steps](docs/GUIDE.md) to verify the ZIP, seal three synthetic events and read a filtered interval from two separate processes. All you need is an ordinary Windows account and PowerShell 7. The exercise uses no live target. You will see why a verified file can still have unknown coverage.
 
+```mermaid
+flowchart TD
+  A["What do you have?"] --> B["A saved v1 stream"]
+  A --> C["An authorized live action"]
+  B --> D["Seal and query by source_seal_id"]
+  C --> E["Plan, record and verify by capture_id"]
+  D --> F["Check scope, loss and original lines"]
+  E --> F
+  E --> G["Optional runtime input plus ETW seal"]
+  G --> H["Query by timeline_id"]
+```
 
-TraceScalpel is API First. Agent clients call its headless JSON-RPC interface.
-The [Agent API contract](docs/AGENT-API.md) covers discovery, compatible artifacts
-and invocation on a managed node.
+## Choose a workflow
 
-For [offline runtime timelines](docs/RUNTIME-TIMELINE.md), use
-`camera.plan_runtime_import`, `camera.import_runtime` and `camera.query_timeline`
-with an existing ETW capture. A saved Frida diagnostic export can be displayed at
-estimated UTC millisecond granularity. A separate timing projection accepts
-source QPC ticks. The reader never starts a probe or changes the original capture.
+| Goal | Start here | Result |
+|---|---|---|
+| Read a saved stream without ETW | [Standalone source](docs/OFFLINE-SOURCE.en.md) | Verified input lines on one source clock |
+| Record one action | [Action handoff](docs/ACTION-HANDOFF.en.md) | A capture and a receipt for another reader |
+| Select sources and cap memory | [Filtering and buffering](docs/FILTERING.en.md) | A checked plan and separate loss counters |
+| Compare events with an ETW interval | [API](docs/AGENT-API.en.md) · [Detailed examples in Chinese](docs/RUNTIME-TIMELINE.md) | Placed and unplaced rows with source locators |
+| Review local audit or Defender headers | [Event Log API](docs/AGENT-API.en.md#security-event-readback) | A bounded read under the caller’s channel permissions |
 
-For [Windows Security auditing and Defender history](docs/WINDOWS-EVENT-LOG.md),
-use `camera.probe_event_log` and `camera.query_event_log` with `tracescalpel.exe`.
-Choose one local source, event IDs, a UTC window and a row limit. This optional
-read returns event headers without starting ETW or changing audit settings.
-For a just-finished action, `camera.recheck_event_log` compares four reads of
-one fixed window and shows when each distinct header was observed.
+### Before a recording
 
-Its current fixture measures five
-operations it performs itself: SHA-256 hashing of the executable file, an
-application marker, an anonymous pipe exchange, a localhost TCP exchange, and a
-temporary file write, read, and cleanup. Each event has a process ID, a
-`fixture_self_report` source, and start and end ticks on one
-`QueryPerformanceCounter` clock. The result also contains the counter
-frequency and a QPC bracket around a precise UTC FILETIME sample. Time values
-are decimal strings so agents can decode them without floating-point rounding.
-These intervals measure the operations in the fixture. Native ETW observation
-and timestamp alignment are tracked in [issue #3](https://github.com/youling/TraceScalpel/issues/3).
+Use `tracescalpel.exe` to check capabilities and plan. Only an authorized, elevated `tracescalpel-capture.exe` can start a target recording. Select process instances and one or more modules for file opens, module loads, TCP or UDP metadata. Wait for `recording` and `ready_qpc` before the action. An ETW event alone cannot establish an application outcome.
 
-Install [Rust with rustup](https://rustup.rs/) and the Windows MSVC build tools,
-then run the following in PowerShell:
+Both modes require `max_rows` and a 1–60 second window. Default `memory` retains up to 8,192 rows and 2 MiB of details. Optional `segmented` stages batches on disk, up to 24,576 rows and 6 MiB of details. A full queue can drop new events. Temporary frames cannot recover an interrupted capture. Check coverage separately from integrity. [Measured limits](https://github.com/youling/TraceScalpel/issues/41#issuecomment-7959349001)
+
+## Build and verify
+
+With [rustup](https://rustup.rs/) and x64 MSVC build tools installed, run these commands in PowerShell at the repository root. The fixture reports five operations it performs itself. Its output is separate from native ETW observations.
 
 ```powershell
 cargo build --locked
-
-@(
-  '{"jsonrpc":"2.0","id":1,"method":"camera.capabilities"}'
-  '{"jsonrpc":"2.0","id":2,"method":"camera.run_fixture"}'
-) | .\target\debug\tracescalpel.exe
+'{"jsonrpc":"2.0","id":1,"method":"camera.run_fixture"}' | .\target\debug\tracescalpel.exe
+cargo test --locked
 ```
 
-Send one UTF-8 JSON-RPC 2.0 request per line. The executable returns one
-newline-delimited response per request with an ID and keeps diagnostics on
-stderr. Requests are limited to 65,536 bytes before the line feed. For capability
-discovery and the self-reporting fixture, omit `params` or pass `{}`. Batches are unsupported. For a fixture run
-whose result you need, include an ID and wait for its response before ending
-the process. A successful result contains `schema_version`, `capture_id`,
-`clock`, and `events`. A fixture failure returns error `-32603` with
-`data.stage`, `data.kind`, and `data.os_error`.
+The fixture hashes its executable, emits an application marker, exchanges data over an anonymous pipe and loopback TCP, then writes, reads and removes a temporary file. Look for `fixture_self_report`, the process ID, start and end QPC ticks, clock frequency and the UTC sampling bracket. Preserve wide integer strings. Set `TRACESCALPEL_FIXTURE_DIR` to choose an existing writable scratch directory.
 
-The fixture uses the account's temporary directory by default. Set
-`TRACESCALPEL_FIXTURE_DIR` to an existing writable directory when launching the
-process to choose its scratch location.
-
-Run the Windows subprocess integration tests with `cargo test --locked`.
-
-On Windows, the elevated capture entry supports a short ETW window for selected
-process instances and event kinds. It seals filtered file-open or TCP/UDP
-metadata and the session receipt. A separate reader verifies the capture and
-queries it by ID through SQLite WAL, binary segments, or redb. The owned fixture
-also supports private ETL. See the [Windows evidence MVP](docs/WINDOWS-MVP.md)
-for the API, local clock contract, and comparison measurements.
-
-## Design and verification
-
-- [Architecture and evidence flow](docs/ARCHITECTURE.md)
-- [Windows x64 package and recovery](docs/WINDOWS-DISTRIBUTION.md)
-- [Tracing tool and licensing research](docs/RESEARCH.md)
-- [Windows plugin research and delivery milestones](docs/PLUGIN-RECONNAISSANCE.md)
-- [Windows capture, clocks and agent protocol research](docs/WINDOWS-FRONTIER.md)
-- [Burst handling and local storage research](docs/BURST-STORAGE.md)
-- [Validation plan and synthetic checks](docs/VALIDATION.md)
-- [Milestones](https://github.com/youling/TraceScalpel/milestones)
+[Distribution and checksums](docs/WINDOWS-DISTRIBUTION.en.md) · [Engineering notes and research](docs/INDEX.md) · [Open issues](https://github.com/youling/TraceScalpel/issues) · [Milestones](https://github.com/youling/TraceScalpel/milestones)
 
 ## Licensing
 
-TraceScalpel's original project material is available under the
-[PolyForm Noncommercial License 1.0.0](LICENSE). Commercial use is available
-under a separate written license from the applicable copyright holders.
-Third-party components remain under their respective upstream licenses.
+TraceScalpel's original project material is available under the [PolyForm Noncommercial License 1.0.0](LICENSE). Commercial use is available under a separate written license from the applicable copyright holders. Third-party components remain under their respective upstream licenses.
 
 Required Notice: Copyright 2026 youling and the TraceScalpel contributors.
