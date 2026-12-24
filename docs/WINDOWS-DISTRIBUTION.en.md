@@ -2,10 +2,12 @@
 
 [简体中文](WINDOWS-DISTRIBUTION.md) · [PowerShell walkthrough](GUIDE.md) · [Agent API](AGENT-API.en.md)
 
+[0.8 · Receipts, sessions and optional service](V08.md)
+
 ## Install or upgrade
 
 1. Choose the exact tag in the handoff on [GitHub Releases](https://github.com/youling/TraceScalpel/releases). Include prereleases when selecting a trial. Download the Windows x64 ZIP and its matching `.zip.sha256`.
-2. Use `Get-FileHash -Algorithm SHA256` and compare with the expected digest. Extract to a fresh folder, check `SHA256SUMS.txt` and inspect `package.json`. The [walkthrough](GUIDE.md) performs the file checks on v0.7.0.
+2. Use `Get-FileHash -Algorithm SHA256` and compare with the expected digest. Extract to a fresh folder, check `SHA256SUMS.txt` and inspect `package.json`. The [walkthrough](GUIDE.md) performs the file checks on v0.8.0.
 3. Run `camera.capabilities` with `tracescalpel.exe`. Check the version, platform, API contract and required methods. Retain these and the ZIP digest in the handoff.
 4. Set `TRACESCALPEL_EVIDENCE_DIR` to the same private root for each process. Verify existing captures with `camera.verify_capture` and standalone sources with `camera.verify_source`. For fixture tests, check write access to both the evidence root and the fixture scratch directory (`TRACESCALPEL_FIXTURE_DIR` or user temp).
 5. Use `tracescalpel-capture.exe` only for authorized live recording or surveys. It requests administrator privileges at startup. The ordinary reader retains its caller's token.

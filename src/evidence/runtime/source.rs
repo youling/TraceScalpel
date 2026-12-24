@@ -189,6 +189,19 @@ pub(crate) fn verify(request: VerifyRequest) -> io::Result<Value> {
     Ok(rows.summary(&request.source_seal_id, header.adapter))
 }
 
+// Count across all pages after a single authenticated read. Input order need not be QPC order.
+pub(crate) fn receipt(id: &str, range: Option<(i64, i64)>) -> io::Result<(Value, usize)> {
+    let bytes = SOURCE.open(id)?;
+    let (header, rows) = open(&bytes)?;
+    let count = range.map_or(rows.events.len(), |(lo, hi)| {
+        rows.events
+            .iter()
+            .filter(|row| (lo as u64..hi as u64).contains(&row.qpc.0))
+            .count()
+    });
+    Ok((rows.summary(id, header.adapter), count))
+}
+
 pub(crate) fn query(request: QueryRequest) -> io::Result<Value> {
     let limit = request.limit.unwrap_or(MAX_PAGE_ROWS);
     if !(1..=MAX_PAGE_ROWS).contains(&limit) {

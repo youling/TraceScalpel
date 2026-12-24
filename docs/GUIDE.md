@@ -2,17 +2,22 @@
 
 [简体中文](GUIDE.zh-CN.md) · [Home](../README.md) · [Agent API](AGENT-API.en.md)
 
-Use **Windows x64 and PowerShell 7** in an ordinary session. The five blocks run in order in the same shell. They unpack the v0.7.0 trial, seal three synthetic events, start fresh readers, and check a capture plan. No administrator access, ETW session, network activity from the sample, Python, or running target is required.
+[0.8 · Receipts, sessions and optional service](V08.md)
+
+Use **Windows x64 and PowerShell 7** in an ordinary session. The five blocks run in order in the same shell. They unpack the v0.8.0 trial, seal three synthetic events, start fresh readers, and check a capture plan. No administrator access, ETW session, network activity from the sample, Python, or running target is required.
 
 ## 1. Verify the download
 
-Save both the [ZIP](https://github.com/youling/TraceScalpel/releases/download/v0.7.0/TraceScalpel-0.7.0-windows-x64-54ecbc364ad0.zip) and [checksum](https://github.com/youling/TraceScalpel/releases/download/v0.7.0/TraceScalpel-0.7.0-windows-x64-54ecbc364ad0.zip.sha256) in one directory. Open PowerShell there. The commands pin the release digest, check the packaged files and create a new folder under your profile. Keep its printed path.
+Download the portable ZIP and matching .sha256 from the [0.8.0 release](https://github.com/youling/TraceScalpel/releases/tag/v0.8.0) into a fresh folder. Open PowerShell there with the independently trusted release digest. The service is a separate download.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-$name = 'TraceScalpel-0.7.0-windows-x64-54ecbc364ad0.zip'
-$zip = (Get-Item -LiteralPath $name).FullName
-$expected = '0f88c96a7033ccf2cc1a0ee8652bb950c1ed710d88f6ab20f6c5e8debf3ca8fc'
+$files = @(Get-ChildItem -File -Filter 'TraceScalpel-0.8.0-windows-x64-*.zip')
+if ($files.Count -ne 1) { throw 'Expected one portable archive' }
+$name = $files[0].Name
+$zip = $files[0].FullName
+$expected = (Read-Host 'Trusted portable ZIP SHA-256').Trim()
+if ($expected -notmatch '^[0-9A-Fa-f]{64}$') { throw 'Invalid digest' }
 $pair = (Get-Content -LiteralPath "$zip.sha256" -Raw).Trim() -split '\s+', 2
 if ($pair[1] -cne $name -or $pair[0] -ne $expected -or
     (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) {
@@ -48,7 +53,7 @@ function Invoke-TraceScalpelExample([string]$Method, [hashtable]$Params = @{}) {
     $reply.result
 }
 $cap = Invoke-TraceScalpelExample 'camera.capabilities'
-if ($cap.version -ne '0.7.0' -or $cap.runtime.token_elevated -ne $false -or
+if ($cap.version -ne '0.8.0' -or $cap.runtime.token_elevated -ne $false -or
     $cap.offline_source.adapters -notcontains 'runtime.events.v1') {
     throw 'Check version, reader privileges and adapters'
 }
@@ -57,7 +62,7 @@ $cap.runtime | Format-List
 $cap.methods.Count
 ```
 
-Expect **0.7.0**, **full**, **token_elevated = False** and **22** methods. Method discovery alone says nothing about whether a recording is ready.
+Expect **0.8.0**, **full**, **token_elevated = False** and **27** methods. Method discovery alone says nothing about whether a recording is ready.
 
 ## 3. Seal three synthetic events
 

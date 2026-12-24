@@ -35,13 +35,13 @@ const FILETIME_TICKS_PER_MS: i128 = 10_000;
 const FILETIME_TICKS_PER_SECOND: i128 = 10_000_000;
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
-pub(super) struct Window {
+pub(in crate::evidence) struct Window {
     pub start_epoch_ms: f64,
     pub end_epoch_ms_exclusive: f64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub(super) struct Report {
+pub(in crate::evidence) struct Report {
     pub anchor_residual_ms: Option<f64>,
     pub anchor_tolerance_ms: u32,
     pub max_anchor_span_ms: Option<f64>,
@@ -58,7 +58,7 @@ pub(super) struct Report {
     pub source_window: Option<Window>,
 }
 
-pub(super) struct Calibration {
+pub(in crate::evidence) struct Calibration {
     mapping: Option<Mapping>,
     same_host: bool,
     tolerance_ms: u32,

@@ -2,7 +2,9 @@
 
 [简体中文](ARCHITECTURE.md) · [Project home](../README.md) · [User guide](GUIDE.md)
 
-TraceScalpel v0.7.0 uses newline-delimited JSON-RPC. The ordinary-privilege `tracescalpel.exe` provides discovery, planning, offline import, and sealed evidence readback. Live target recording uses the authorized elevated `tracescalpel-capture.exe` entry point. The deployment operator selects the node, verifies the binaries, configures the private evidence directory, and manages permissions and transport. [Agent API and fleet invocation](AGENT-API.en.md) · [Windows x64 distribution and verification](WINDOWS-DISTRIBUTION.en.md)
+[0.8 · Receipts, sessions and optional service](V08.md)
+
+TraceScalpel v0.8.0 uses newline-delimited JSON-RPC. The ordinary-privilege `tracescalpel.exe` provides discovery, planning, offline import, and sealed evidence readback. Live target recording uses the authorized elevated `tracescalpel-capture.exe` entry point. The deployment operator selects the node, verifies the binaries, configures the private evidence directory, and manages permissions and transport. [Agent API and fleet invocation](AGENT-API.en.md) · [Windows x64 distribution and verification](WINDOWS-DISTRIBUTION.en.md)
 
 ## Live Windows target recording
 

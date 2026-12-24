@@ -2,6 +2,8 @@
 
 [English](WINDOWS-DISTRIBUTION.en.md) · [上手教程](GUIDE.zh-CN.md)
 
+[0.8 · 观测回执、会话与独立授权服务](V08.md)
+
 发行包提供 Windows x64 的两个独立入口、Agent API 文档、依赖与许可清单、源码提交及文件摘要。采集入口在启动时申请 Windows 管理员令牌。查询入口使用当前调用者的令牌。宿主决定何时授权采集，并为两个入口分别指定同一份有访问权限的私有证据目录。 [Agent API](AGENT-API.md) · [目标录制与查询](WINDOWS-MVP.md#目标实例短窗录制)
 
 ## Agent 下载与升级

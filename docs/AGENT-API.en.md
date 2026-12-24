@@ -2,7 +2,9 @@
 
 [User guide](GUIDE.md) · [简体中文](AGENT-API.md)
 
-TraceScalpel 0.7.0 provides capture, verification, and queries through local JSON-RPC on Windows x64. Saved v1 event files can be sealed independently. Target recording supports memory or segmented buffering. [Independent offline sources](OFFLINE-SOURCE.en.md) · [Filtering, buffering, and receipts](FILTERING.en.md)
+[0.8 · Receipts, sessions and optional service](V08.md)
+
+TraceScalpel 0.8.0 provides capture, verification, and queries through local JSON-RPC on Windows x64. Saved v1 event files can be sealed independently. Target recording supports memory or segmented buffering. [Independent offline sources](OFFLINE-SOURCE.en.md) · [Filtering, buffering, and receipts](FILTERING.en.md)
 
 ## Local API
 
@@ -22,7 +24,7 @@ For operations on seals, point `TRACESCALPEL_EVIDENCE_DIR` to the same existing 
 
 ### Method directory
 
-`full` mode exposes these 22 methods.
+`full` mode exposes these 27 methods.
 
 | Method | Purpose |
 | --- | --- |
@@ -48,6 +50,11 @@ For operations on seals, point `TRACESCALPEL_EVIDENCE_DIR` to the same existing 
 | `camera.seal_source` | Independently seal a saved v1 event file and return a `source_seal_id`. |
 | `camera.verify_source` | Verify the sealed bytes and input format by `source_seal_id`. |
 | `camera.query_source` | Page through a `source_seal_id` in the source's own QPC domain. |
+| `camera.pause_capture` | Drain and seal the active segment. |
+| `camera.resume_capture` | Revalidate and start a new segment. |
+| `camera.query_session` | Verify a session snapshot and page its ready intervals. |
+| `camera.observation_receipt` | Read source coverage, counts and clocks. |
+| `camera.align_clocks` | Project supplied instants and report the error basis. |
 
 Survey file profiles are listed in `system_survey.file_activity_profiles`. For `camera.survey_idle`, omit `file_activity` for the default `full` profile or request `initiation`. Choose according to whether you need file operation starts or also need completions. Check the echoed profile and effective ETW flags in the result.
 
@@ -78,7 +85,7 @@ Use bidirectional stdio on the same elevated capture process and keep stdin open
 | --- | --- |
 | `camera.start_capture` | Accepts the same parameters as `camera.record_target`. |
 | `camera.plan_capture` | Accepts the same parameters as `camera.start_capture`. Validates the modules, scope, and budgets and returns the plan and token state. |
-| `camera.capture_status` | Takes `observation_id`. Reports `starting`, `recording`, `draining`, `sealing`, `sealed`, or `failed`. It returns `capture_id` once sealed, or a failure reason. |
+| `camera.capture_status` | Takes `observation_id`. Reports `starting`, `recording`, `pausing`, `paused`, `closed`, `draining`, `sealing`, `sealed`, or `failed`. It returns `capture_id` once sealed, or a failure reason. |
 | `camera.mark` | Takes `observation_id`, `marker_id`, and an optional `label`. Each session supports up to 64 markers. IDs are 1–64 ASCII bytes using letters, digits, or `-_.:`. Labels are at most 128 UTF-8 bytes and contain no control characters. The QPC timestamp is taken when the marker is accepted. Retrying with the same ID and label returns the original marker. Persistence reports `pending_seal`, `sealed`, or `unsealed` after failure. |
 | `camera.stop_capture` | Takes `observation_id`. The first accepted stop during recording fixes the exclusive cutoff tick. Poll afterward for draining and sealing. With no stop request the original deadline applies. |
 
@@ -86,7 +93,7 @@ Wait for `recording` and `ready_qpc`, then submit the start marker. Wait for its
 
 If `StartTraceW` returns Win32 1450 during target startup, TraceScalpel retries once within the same startup deadline with a smaller initial ETW buffer reservation. After success, `session.start_attempts` in the native seal receipt reports the requested buffer sizes and counts, and the Win32 outcomes. After session startup failure, `camera.capture_status` exposes the attempts in `failure.data.native_failure.attempts`. Use Windows' actual buffer pool and loss counters to assess coverage. [Windows implementation notes](WINDOWS-MVP.md)
 
-In 0.7.0, `capture.buffering` defaults to `memory`, with up to 8,192 retained rows or 2 MiB of cumulative event details. When you explicitly choose `segmented`, a dedicated writer receives batches through a bounded queue and writes temporary segments, with up to 24,576 retained rows or 6 MiB of details. Both modes require an explicit `max_rows` and record for up to 60 seconds. `backend` selects the final index independently. Inspect `counts.queue_dropped`, row or byte budget drops, and system ETW loss separately. An early stop trims data to the exclusive cutoff, and the manifest is published after successful sealing. The receipt seals the markers. Temporary segments carry no recovery guarantee after interruption. [Filtering, buffering, and receipts](FILTERING.en.md)
+In 0.8.0, `capture.buffering` defaults to `memory`, with up to 8,192 retained rows or 2 MiB of cumulative event details. When you explicitly choose `segmented`, a dedicated writer receives batches through a bounded queue and writes temporary segments, with up to 24,576 retained rows or 6 MiB of details. Both modes require an explicit `max_rows` and record for up to 60 seconds. `backend` selects the final index independently. Inspect `counts.queue_dropped`, row or byte budget drops, and system ETW loss separately. An early stop trims data to the exclusive cutoff, and the manifest is published after successful sealing. The receipt seals the markers. Temporary segments carry no recovery guarantee after interruption. [Filtering, buffering, and receipts](FILTERING.en.md)
 
 In legacy event selection, use `module_path_prefixes` for module loads and `file_path_prefixes` for file opens. Module rows retain the loading process instance, module path, raw QPC, and sealed locator. Set `measure_visibility: true` to record `recorder_visible_qpc` after scope matching and before serialization. The difference measures the interval between the source timestamp and that recorder step. [Module anchors and independent readback](MODULE-ANCHOR.md)
 

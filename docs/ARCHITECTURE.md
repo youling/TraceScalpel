@@ -2,7 +2,9 @@
 
 [English](ARCHITECTURE.en.md) · [项目首页](../README.zh-CN.md) · [使用教程](GUIDE.zh-CN.md)
 
-TraceScalpel v0.7.0 使用逐行 JSON-RPC。普通权限的 `tracescalpel.exe` 提供发现、规划、离线导入和封存读回。实时目标录制使用获授权的管理员入口 `tracescalpel-capture.exe`。部署方选择节点、校验制品、配置私有证据目录并管理权限和传输。 [Agent API 与舰队调用](AGENT-API.md) · [Windows x64 发行与校验](WINDOWS-DISTRIBUTION.md)
+[0.8 · 观测回执、会话与独立授权服务](V08.md)
+
+TraceScalpel v0.8.0 使用逐行 JSON-RPC。普通权限的 `tracescalpel.exe` 提供发现、规划、离线导入和封存读回。实时目标录制使用获授权的管理员入口 `tracescalpel-capture.exe`。部署方选择节点、校验制品、配置私有证据目录并管理权限和传输。 [Agent API 与舰队调用](AGENT-API.md) · [Windows x64 发行与校验](WINDOWS-DISTRIBUTION.md)
 
 ## Windows 实时目标录制
 
