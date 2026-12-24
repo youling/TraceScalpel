@@ -38,15 +38,15 @@
 阶段图为 `DERIVED`。实线表示在基线代码可追溯的边，虚线表示候选新增边。来源随每个实验确认。
 
 ```mermaid
-flowchart LR
-    Caller["人 / Agent / Fleet"] --> Recorder["录制计划、会话、时钟与预算"]
-    Recorder --> Native["内置 ETW 模块：识别、过滤、归属"]
-    Native --> Archive["既有封存与查询"]
+flowchart TD
+    Caller["人 / Agent / Fleet<br/>Operator, agent or fleet"] --> Recorder["计划、会话、时钟与预算<br/>Plan, session, clock and limits"]
+    Recorder --> Native["ETW 过滤与归属<br/>Built-in ETW filters and ownership"]
+    Native --> Archive["既有封存与查询<br/>Seal and query"]
     Recorder --> Archive
-    Recorder -.必需性、范围与期限.-> Sources["候选外部观测：UIA、ETL、pcapng、flow"]
-    Sources -.有界事件与原件引用.-> Recorder
-    Caller -.目标与独立动作授权.-> Actions["候选动作：应用 API、已验证 UIA"]
-    Actions -.动作标记与结果引用.-> Recorder
+    Recorder -. 必需性、范围与期限 / scope and deadline .-> Sources["候选外部观测：UIA、ETL、pcapng、flow<br/>Candidate external sources"]
+    Sources -. 有界事件与原件引用 / events and locators .-> Recorder
+    Caller -. 目标与独立动作授权 / action approval .-> Actions["候选动作：应用 API、UIA<br/>Candidate app actions"]
+    Actions -. 动作标记与结果引用 / markers and results .-> Recorder
 ```
 
 - **插件目录**声明稳定 ID、角色、版本、OS/架构、可用性、合法配置、权限和时钟能力。一次计划记录实际选中配置和可执行文件身份。用户和 Agent 走同一只读预检和计划。

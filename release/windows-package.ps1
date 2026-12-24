@@ -36,10 +36,22 @@ try {
     $output = Join-Path $metadata.target_directory "$platform/release"
     [IO.Directory]::CreateDirectory($stage) | Out-Null
     $documents = [IO.Directory]::CreateDirectory((Join-Path $stage 'docs')).FullName
-    foreach ($file in @('LICENSE', 'Cargo.lock', 'rust-toolchain.toml')) {
+    foreach ($file in @('LICENSE', 'Cargo.lock', 'rust-toolchain.toml', 'README.md', 'README.zh-CN.md')) {
         Copy-Item -LiteralPath $file -Destination $stage
     }
-    foreach ($file in @('AGENT-API.md', 'WINDOWS-MVP.md', 'WINDOWS-DISTRIBUTION.md', 'MODULE-ANCHOR.md', 'OBSERVATION-RESEARCH.md', 'ACTION-HANDOFF.md', 'WINDOWS-EVENT-LOG.md', 'RUNTIME-TIMELINE.md', 'LIGHTWEIGHT-TIMELINES.md', 'RUNTIME-EVENT.md', 'RUNTIME-EVENT-RESEARCH.md', 'PLUGIN-RECONNAISSANCE.md', 'FILTERING.md', 'OFFLINE-SOURCE.md')) {
+    $manuals = @(
+        'ACTION-HANDOFF.en.md', 'ACTION-HANDOFF.md', 'AGENT-API.en.md'
+        'AGENT-API.md', 'ARCHITECTURE.en.md', 'ARCHITECTURE.md'
+        'BURST-STORAGE.md', 'EVENT-LOG-RECONNAISSANCE.md', 'FILTERING.en.md'
+        'FILTERING.md', 'GUIDE.md', 'GUIDE.zh-CN.md'
+        'INDEX.md', 'LIGHTWEIGHT-TIMELINES.md', 'MODULE-ANCHOR.md'
+        'OBSERVATION-RESEARCH.md', 'OFFLINE-SOURCE.en.md', 'OFFLINE-SOURCE.md'
+        'PLUGIN-RECONNAISSANCE.md', 'RESEARCH.md', 'RUNTIME-EVENT-RESEARCH.md'
+        'RUNTIME-EVENT.md', 'RUNTIME-TIMELINE.md', 'VALIDATION.md'
+        'WINDOWS-DISTRIBUTION.en.md', 'WINDOWS-DISTRIBUTION.md', 'WINDOWS-EVENT-LOG.md'
+        'WINDOWS-FRONTIER.md', 'WINDOWS-MVP.md'
+    )
+    foreach ($file in $manuals) {
         Copy-Item -LiteralPath (Join-Path 'docs' $file) -Destination $documents
     }
     foreach ($asset in @('schemas/runtime-event.v1.schema.json', 'examples/runtime_events.py')) {

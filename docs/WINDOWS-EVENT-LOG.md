@@ -77,16 +77,16 @@ if ($check.state -eq 'readable') {
 基线为 [v0.1.1](https://github.com/youling/TraceScalpel/tree/be57c14c29ff655a67ac5beb8408512be031ff3e)。已有四个可选 ETW 模块围绕进程实例、QPC 和目标封存工作。此次增加内置的历史来源目录，沿用 JSON-RPC 和现有 `windows-sys 0.61.2` 绑定，只启用 EventLog 功能。Windows 自带 `wevtapi.dll`，无新增第三方运行时。与 [#26](https://github.com/youling/TraceScalpel/issues/26) 的外部进程插件试验分开验收。
 
 ```mermaid
-flowchart LR
-    A[Agent] --> D[能力目录]
-    D --> P[按所选通道试读]
-    P -->|可读| Q[指定 UTC 窗口和编号]
-    P -->|拒绝或不可用| F[返回失败阶段和错误码]
-    Q --> W[Windows Event Log 过滤]
-    W --> R[只渲染三个标量]
-    R --> S[范围校验及计数]
-    S --> H[事件头和覆盖回执]
-    W -->|失败| F
+flowchart TD
+    A["Agent"] --> D["能力目录<br/>Capabilities"]
+    D --> P["按所选通道试读<br/>Probe one channel"]
+    P -->|可读 / readable| Q["指定 UTC 窗口和编号<br/>UTC window and IDs"]
+    P -->|拒绝或不可用 / unavailable| F["返回失败阶段和错误码<br/>Failure stage and code"]
+    Q --> W["Windows Event Log 过滤<br/>Windows Event Log filter"]
+    W --> R["只渲染三个标量<br/>Read three scalar fields"]
+    R --> S["范围校验及计数<br/>Check scope and count"]
+    S --> H["事件头和覆盖回执<br/>Headers and coverage"]
+    W -->|失败 / failed| F
 ```
 
 | 路线 | 证据和决定 |

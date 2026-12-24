@@ -1,5 +1,7 @@
 # Windows x64 发行与下载
 
+[English](WINDOWS-DISTRIBUTION.en.md) · [上手教程](GUIDE.zh-CN.md)
+
 发行包提供 Windows x64 的两个独立入口、Agent API 文档、依赖与许可清单、源码提交及文件摘要。采集入口在启动时申请 Windows 管理员令牌。查询入口使用当前调用者的令牌。宿主决定何时授权采集，并为两个入口分别指定同一份有访问权限的私有证据目录。 [Agent API](AGENT-API.md) · [目标录制与查询](WINDOWS-MVP.md#目标实例短窗录制)
 
 ## Agent 下载与升级
@@ -7,6 +9,8 @@
 从 [GitHub Releases](https://github.com/youling/TraceScalpel/releases) 选择工单或交接回执给出的版本，下载同一版本 Assets 下的 Windows x64 ZIP 和对应 `.zip.sha256`。当前项目也提供预发行包。交接应给出明确版本和发行链接，复测沿用同一版本及 SHA-256。
 
 用 `Get-FileHash -Algorithm SHA256` 对照校验文件中的 ZIP SHA-256。解压到新的本地目录，按 `SHA256SUMS.txt` 验证包内文件，并以普通权限调用 `camera.capabilities` 核对版本、接口和目标能力。定位到同一私有证据目录后，可用 `camera.verify_capture` 复核已有封存。运行回执记录版本、平台和 ZIP SHA-256，便于在其他兼容工作站复用同一制品。 [Agent API](AGENT-API.md#节点内接口)
+
+排查自有负载写入失败时，分别检查证据目录及临时文件目录（`TRACESCALPEL_FIXTURE_DIR`，默认使用用户临时目录）的写权限。独立来源用 `camera.verify_source` 核验。
 
 ## 修复发行流程
 

@@ -1,12 +1,14 @@
 # 独立离线事件源封存
 
+[使用指南](GUIDE.zh-CN.md) · [English](OFFLINE-SOURCE.en.md)
+
 TraceScalpel 0.7.0 可以单独封存已保存的 v1 事件流。普通权限进程通过标准输入提交 JSON-RPC，通过同一个封存 ID 验证和分页读回。请求只需访问同一个现有私有证据目录，无需运行采集或先建立 ETW 父封存。
 
 在 `camera.capabilities` 的 `offline_source` 中查看入口、适配器和预算。支持 `runtime.events.v1` 和 `frida.events.v1`。两者沿用 [v1 事件格式](RUNTIME-EVENT.md#文件) 的首行来源头及严格的事件字段，分别接受直接事件对象和已保存的 `send` 外层。使用通用合成数据或已获准留存的非敏感事件元数据。
 
 ## 发布与独立读回
 
-将 `TRACESCALPEL_EVIDENCE_DIR` 设置为现有的私有证据目录。把数据保存为 `runtime-demo.jsonl` 后，向 `tracescalpel.exe` 标准输入逐行提交以下请求。用第一条响应返回的 `result.source_seal_id` 替换占位 ID。
+将 `TRACESCALPEL_EVIDENCE_DIR` 设置为现有的私有证据目录。把数据保存到该目录下的 `runtime-demo.jsonl` 后，向 `tracescalpel.exe` 标准输入逐行提交以下请求。用第一条响应返回的 `result.source_seal_id` 替换占位 ID。
 
 ```jsonl
 {"jsonrpc":"2.0","id":1,"method":"camera.seal_source","params":{"adapter":"runtime.events.v1","input_id":"demo"}}
