@@ -4,7 +4,7 @@
 
 [0.8 · 观测回执、会话与独立授权服务](V08.md)
 
-TraceScalpel 0.8.0 在 Windows x64 上通过本机 JSON-RPC 提供采集、核验与查询。已有 v1 事件文件可以独立封存。目标录制可选择内存或分段缓冲。 [独立离线源](OFFLINE-SOURCE.md) · [过滤、缓冲和回执](FILTERING.md)
+TraceScalpel 0.9.0 在 Windows x64 上通过本机 JSON-RPC 提供采集、核验与查询。已有 v1 事件文件可以独立封存。目标录制可选择内存或分段缓冲。 [独立离线源](OFFLINE-SOURCE.md) · [过滤、缓冲和回执](FILTERING.md)
 
 ## 节点内接口
 
@@ -24,7 +24,7 @@ TraceScalpel 0.8.0 在 Windows x64 上通过本机 JSON-RPC 提供采集、核�
 
 ### 方法目录
 
-`full` 模式公开以下 27 个方法。
+`full` 模式公开以下 31 个方法。
 
 | 方法 | 用途 |
 | --- | --- |
@@ -55,6 +55,12 @@ TraceScalpel 0.8.0 在 Windows x64 上通过本机 JSON-RPC 提供采集、核�
 | `camera.query_session` | 核验多段快照并分页。 |
 | `camera.observation_receipt` | 投影来源覆盖、计数与时钟。 |
 | `camera.align_clocks` | 对时并报告误差依据。 |
+| `camera.plan_sources` | 规划自有来源及预算。 |
+| `camera.record_sources` | 记录自有来源，返回动作和来源标识。 |
+| `camera.action_receipt` | 绑定封存动作标记及可选离线来源。 |
+| `camera.verify_action` | 按 `action_id` 重放并核验动作证据。 |
+
+自有来源当前仅支持内置 fixture，不支持动态插件或第三方实时交互。参数、标记和独立读回见 [动作协议](ACTIONS.md)。
 
 文件统计档位由 `system_survey.file_activity_profiles` 声明。`camera.survey_idle` 的 `file_activity` 可省略或选 `full`、`initiation`。调用者根据所需的文件起始或结束证据选择档位，并用响应回显和实际 ETW flags 核对。
 
@@ -93,7 +99,7 @@ TraceScalpel 0.8.0 在 Windows x64 上通过本机 JSON-RPC 提供采集、核�
 
 目标采集的 `StartTraceW` 返回 Win32 1450 时，在同一个启动期限内用较小的初始 ETW 缓冲预留重试一次。成功后的原生封存回执在 `session.start_attempts` 报告每次请求的缓冲区大小、最小及最大个数和 Win32 结果。启动失败时，`camera.capture_status` 的 `failure.data.native_failure.attempts` 提供同样的尝试记录。回执仍以 Windows 报告的实际池和丢失计数判断覆盖。 [Windows 实现说明](WINDOWS-MVP.md)
 
-0.8.0 的 `capture.buffering` 默认为 `memory`，最多保留 8,192 行或 2 MiB 累计详情。显式选择 `segmented` 后，专用写线程经有界队列写入临时段，最多保留 24,576 行或 6 MiB 累计详情。两者都要求显式 `max_rows`，录制最长 60 秒。`backend` 独立选择最终封存索引。`counts.queue_dropped`、行或字节预算丢失及系统 ETW 丢失应分别检查。提前停止后按排他截止 tick 裁剪，成功封存才发布清单。标记随回执封存，临时段没有中断恢复承诺。 [过滤、缓冲和回执](FILTERING.md)
+0.9.0 的 `capture.buffering` 默认为 `memory`，最多保留 8,192 行或 2 MiB 累计详情。显式选择 `segmented` 后，专用写线程经有界队列写入临时段，最多保留 24,576 行或 6 MiB 累计详情。两者都要求显式 `max_rows`，录制最长 60 秒。`backend` 独立选择最终封存索引。`counts.queue_dropped`、行或字节预算丢失及系统 ETW 丢失应分别检查。提前停止后按排他截止 tick 裁剪，成功封存才发布清单。标记随回执封存，临时段没有中断恢复承诺。 [过滤、缓冲和回执](FILTERING.md)
 
 旧事件选择模式下，模块加载和文件打开分别使用 `module_path_prefixes`、`file_path_prefixes`。模块行保留加载进程实例、模块路径、原始 QPC 和封存定位。采集请求可选 `measure_visibility: true`，在保留候选完成范围匹配后、序列化前另取 QPC，返回 `recorder_visible_qpc`。该时差量化来源记时到采集器该处理点的间隔。 [模块锚点与独立回读](MODULE-ANCHOR.md)
 

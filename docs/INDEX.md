@@ -1,8 +1,8 @@
 # TraceScalpel · 文档与图解 / Manuals and diagrams
 
-[简体中文首页](../README.zh-CN.md) · [English home](../README.md) · [v0.8.0 Windows x64](https://github.com/youling/TraceScalpel/releases/tag/v0.8.0)
+[简体中文首页](../README.zh-CN.md) · [English home](../README.md) · [v0.9.0 Windows x64](https://github.com/youling/TraceScalpel/releases/tag/v0.9.0)
 
-[0.8 · Receipts, sessions and optional service](V08.md)
+[0.9 · Owned sources and actions](V09.md) · [Action protocol / 动作协议](ACTIONS.md) · [0.8 notes](V08.md)
 
 第一次使用请从上手教程开始。它只处理模拟数据，最后一步仅做预检。
 
@@ -17,7 +17,7 @@ Start with the walkthrough. It uses synthetic data and ends with a plan, without
 | [动作交接](ACTION-HANDOFF.md) | [Action handoff](ACTION-HANDOFF.en.md) | 一次动作，两位读者 / Record once and verify independently |
 | [过滤与缓冲](FILTERING.md) | [Filtering and buffering](FILTERING.en.md) | 窗口、容量和丢失 / Bounds and loss |
 | [独立离线源](OFFLINE-SOURCE.md) | [Standalone sources](OFFLINE-SOURCE.en.md) | 无 ETW 父封存 / No parent capture required |
-| [Agent API](AGENT-API.md) | [Agent API](AGENT-API.en.md) | 27 个方法、权限与交接 / Methods, privileges and handoff |
+| [Agent API](AGENT-API.md) | [Agent API](AGENT-API.en.md) | 31 个方法、权限与交接 / Methods, privileges and handoff |
 
 ## 交接标识 / What to keep
 
@@ -26,6 +26,7 @@ Start with the walkthrough. It uses synthetic data and ends with a plan, without
 | `observation_id` | 录制期间保持原连接 / Keep the original recording process alive | `camera.capture_status` |
 | `capture_id` | 完整封存目录 / Whole capture folder | `camera.verify_capture` → `camera.query_events` |
 | `source_seal_id` | 整个 `source-…` 目录 / Whole standalone folder | `camera.verify_source` → `camera.query_source` |
+| `action_id` | 动作及所引用的封存 / Action and referenced seals | `camera.verify_action` |
 | `timeline_id` | 父封存及派生目录 / Parent capture and derived timeline | `camera.query_timeline` |
 
 ## 专题与调研 / Technical notes and research

@@ -181,6 +181,7 @@ jobs:
           if ($package.Count -ne 1) { throw 'Expected exactly one extracted Windows package' }
           $scope = Join-Path $env:RUNNER_TEMP 'tracescalpel-owned-action'
           ./validation/action_handoff.ps1 -ActionScript (Join-Path $package[0].FullName 'tracescalpel-action.ps1') -BinaryDirectory $package[0].FullName -OutputDirectory $scope
+          python -B validation/owned_sources.py $package[0].FullName --handoff $scope
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: TraceScalpel-windows-x64

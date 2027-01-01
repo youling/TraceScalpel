@@ -1,18 +1,20 @@
 # 第一次封存与复验
 
+
+当前 v0.9.0 的自有来源和动作流程见 [动作协议](ACTIONS.md) 与 [版本说明](V09.md)。
 [English](GUIDE.md) · [项目首页](../README.zh-CN.md) · [Agent API](AGENT-API.md)
 
 [0.8 · 观测回执、会话与独立授权服务](V08.md)
 
-请在 **Windows x64、PowerShell 7、普通账号** 下按顺序执行这五段命令，保持同一个终端。你将解压 v0.8.0 试用版，封存三条模拟事件，用新进程核验和翻页，再检查一份录制计划。样例无需联网、提权、启动 ETW、安装 Python 或运行目标程序。
+请在 **Windows x64、PowerShell 7、普通账号** 下按顺序执行这五段命令，保持同一个终端。你将解压 v0.9.0 试用版，封存三条模拟事件，用新进程核验和翻页，再检查一份录制计划。样例无需联网、提权、启动 ETW、安装 Python 或运行目标程序。
 
 ## 1. 核验下载
 
-从 [0.8.0 发行页](https://github.com/youling/TraceScalpel/releases/tag/v0.8.0) 下载便携 ZIP 和同名 .sha256，放在空目录。准备独立可信的发行摘要，打开 PowerShell。服务包单独提供。
+从 [0.9.0 发行页](https://github.com/youling/TraceScalpel/releases/tag/v0.9.0) 下载便携 ZIP 和同名 .sha256，放在空目录。准备独立可信的发行摘要，打开 PowerShell。服务包单独提供。
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-$files = @(Get-ChildItem -File -Filter 'TraceScalpel-0.8.0-windows-x64-*.zip')
+$files = @(Get-ChildItem -File -Filter 'TraceScalpel-0.9.0-windows-x64-*.zip')
 if ($files.Count -ne 1) { throw 'Expected one portable archive' }
 $name = $files[0].Name
 $zip = $files[0].FullName
@@ -53,7 +55,7 @@ function Invoke-TraceScalpelExample([string]$Method, [hashtable]$Params = @{}) {
     $reply.result
 }
 $cap = Invoke-TraceScalpelExample 'camera.capabilities'
-if ($cap.version -ne '0.8.0' -or $cap.runtime.token_elevated -ne $false -or
+if ($cap.version -ne '0.9.0' -or $cap.runtime.token_elevated -ne $false -or
     $cap.offline_source.adapters -notcontains 'runtime.events.v1') {
     throw 'Check version, reader privileges and adapters'
 }
@@ -62,7 +64,7 @@ $cap.runtime | Format-List
 $cap.methods.Count
 ```
 
-预期看到 **0.8.0**、**full**、**token_elevated = False** 和 **27** 个方法。能力清单只说明入口识别哪些请求，录制是否就绪还需单独确认。
+预期看到 **0.9.0**、**full**、**token_elevated = False** 和 **31** 个方法。能力清单只说明入口识别哪些请求，录制是否就绪还需单独确认。
 
 ## 3. 封存三条模拟事件
 

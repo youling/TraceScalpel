@@ -1,5 +1,7 @@
 # Windows x64 发行与下载
 
+
+当前 v0.9.0 的自有来源和动作流程见 [动作协议](ACTIONS.md) 与 [版本说明](V09.md)。
 [English](WINDOWS-DISTRIBUTION.en.md) · [上手教程](GUIDE.zh-CN.md)
 
 [0.8 · 观测回执、会话与独立授权服务](V08.md)

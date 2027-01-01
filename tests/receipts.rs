@@ -16,12 +16,15 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> Self {
+        // Parallel tests can observe the same Windows wall-clock tick.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let index = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("receipts-{}-{nonce}", std::process::id()));
+            .join(format!("receipts-{}-{nonce}-{index}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }

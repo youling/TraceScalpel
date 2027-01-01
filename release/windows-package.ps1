@@ -50,7 +50,7 @@ try {
         Copy-Item -LiteralPath $file -Destination $stage
     }
     $manuals = @(
-        'V08.md', 'SESSIONS.md', 'RECEIPT.md', 'SERVICE.md'
+        'V08.md', 'V09.md', 'ACTIONS.md', 'SESSIONS.md', 'RECEIPT.md', 'SERVICE.md'
         'ACTION-HANDOFF.en.md', 'ACTION-HANDOFF.md', 'AGENT-API.en.md'
         'AGENT-API.md', 'ARCHITECTURE.en.md', 'ARCHITECTURE.md'
         'BURST-STORAGE.md', 'EVENT-LOG-RECONNAISSANCE.md', 'FILTERING.en.md'
@@ -71,7 +71,9 @@ try {
         Copy-Item -LiteralPath $asset -Destination $destination
     }
     $validation = [IO.Directory]::CreateDirectory((Join-Path $stage 'validation')).FullName
-    Copy-Item -LiteralPath 'validation/anchor_report.py' -Destination $validation
+    foreach ($file in @('validation/anchor_report.py', 'validation/owned_sources.py')) {
+        Copy-Item -LiteralPath $file -Destination $validation
+    }
     if ($ServiceOnly) {
         Copy-Item -LiteralPath 'release/service' -Destination $stage -Recurse
     } else {

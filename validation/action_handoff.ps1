@@ -131,6 +131,7 @@ try {
     foreach ($phase in @($receipt.phases.preflight, $receipt.phases.capture, $receipt.phases.seal_verification)) {
         if ($null -eq $phase -or $phase.token_elevated -isnot [bool] -or $phase.token_elevated -ne $elevated) { throw 'Phase token elevation is absent or incorrect.' }
     }
+    if ($sealed.action_id -cnotmatch '^action-[0-9a-f]{64}$') { throw 'Missing action ID.' }
     $captureDir = Join-Path $root $sealed.capture_id
     if ((Get-FileHash -LiteralPath (Join-Path $captureDir 'manifest.json') -Algorithm SHA256).Hash -ine $receipt.capture.manifest_sha256 -or
         (Get-FileHash -LiteralPath (Join-Path $captureDir 'etw-receipt.json') -Algorithm SHA256).Hash -ine $receipt.capture.etw_receipt_sha256) { throw 'Sealed file digest differs from handoff.' }

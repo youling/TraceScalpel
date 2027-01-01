@@ -18,6 +18,11 @@ use std::io::{self, BufRead, Write};
 
 pub use startup::capture_preflight;
 
+#[doc(hidden)]
+pub fn owned_child() -> io::Result<()> {
+    evidence::owned::child()
+}
+
 #[cfg(feature = "service")]
 pub fn service_record(request_json: &str) -> io::Result<Value> {
     startup::capture_preflight()?;
@@ -251,7 +256,8 @@ fn handle(
                     "camera.plan_runtime_import", "camera.import_runtime", "camera.query_timeline",
                     "camera.seal_source", "camera.verify_source", "camera.query_source",
                     "camera.pause_capture", "camera.resume_capture", "camera.query_session",
-                    "camera.observation_receipt", "camera.align_clocks"
+                    "camera.observation_receipt", "camera.align_clocks",
+                    "camera.plan_sources", "camera.record_sources", "camera.action_receipt", "camera.verify_action"
                 ][..] },
                 "storage_backends": if survey_only { &[][..] } else { &["sqlite", "segments", "redb"][..] },
                 "fixture_sources": if survey_only { &[][..] } else { &["fixture_self_report", "etw_owned"][..] },
@@ -260,6 +266,8 @@ fn handle(
                 "max_request_bytes": MAX_LINE_BYTES,
                 "event_log": (!survey_only).then(event_log::catalog),
                 "runtime_import": (!survey_only).then(runtime::catalog),
+                "owned_sources": (!survey_only).then(evidence::owned::catalog),
+                "action_receipts": (!survey_only).then(evidence::action::catalog),
                 "offline_source": (!survey_only).then(runtime::source::catalog),
                 "system_survey": {"aggregate_only": true, "requires_elevation": true, "maximum_seconds": 120,
                     "file_activity_profiles": ["full", "initiation"], "default_file_activity": "full"},
@@ -323,6 +331,10 @@ fn handle(
             | "camera.resume_capture"
             | "camera.query_session"
             | "camera.observation_receipt"
+            | "camera.plan_sources"
+            | "camera.record_sources"
+            | "camera.action_receipt"
+            | "camera.verify_action"
             | "camera.align_clocks",
             _,
         ) if !respond => {
@@ -349,6 +361,18 @@ fn handle(
         }
         ("camera.query_session", _) => {
             evidence_response(id, object.get("params"), evidence::session::query)
+        }
+        ("camera.plan_sources", _) => {
+            evidence_response(id, object.get("params"), evidence::owned::plan)
+        }
+        ("camera.record_sources", _) => {
+            evidence_response(id, object.get("params"), evidence::action::record)
+        }
+        ("camera.action_receipt", _) => {
+            evidence_response(id, object.get("params"), evidence::action::create)
+        }
+        ("camera.verify_action", _) => {
+            evidence_response(id, object.get("params"), evidence::action::verify)
         }
         ("camera.align_clocks", _) => {
             evidence_response(id, object.get("params"), evidence::calibration::align)

@@ -13,11 +13,17 @@ impl Scratch {
     fn new() -> Self {
         let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
         fs::create_dir_all(&root).unwrap();
+        // Parallel tests can observe the same Windows wall-clock tick.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let index = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = root.join(format!("camera-agent-test-{}-{unique}", std::process::id()));
+        let path = root.join(format!(
+            "camera-agent-test-{}-{unique}-{index}",
+            std::process::id()
+        ));
         fs::create_dir(&path).unwrap();
         Self(path)
     }
