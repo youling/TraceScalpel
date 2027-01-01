@@ -4,7 +4,7 @@
 
 [0.8 · Receipts, sessions and optional service](V08.md)
 
-TraceScalpel v0.8.0 uses newline-delimited JSON-RPC. The ordinary-privilege `tracescalpel.exe` provides discovery, planning, offline import, and sealed evidence readback. Live target recording uses the authorized elevated `tracescalpel-capture.exe` entry point. The deployment operator selects the node, verifies the binaries, configures the private evidence directory, and manages permissions and transport. [Agent API and fleet invocation](AGENT-API.en.md) · [Windows x64 distribution and verification](WINDOWS-DISTRIBUTION.en.md)
+TraceScalpel v0.9.0 uses newline-delimited JSON-RPC. The ordinary-privilege `tracescalpel.exe` provides discovery, planning, offline import, and sealed evidence readback. Live target recording uses the authorized elevated `tracescalpel-capture.exe` entry point. The deployment operator selects the node, verifies the binaries, configures the private evidence directory, and manages permissions and transport. [Agent API and fleet invocation](AGENT-API.en.md) · [Windows x64 distribution and verification](WINDOWS-DISTRIBUTION.en.md)
 
 ## Live Windows target recording
 
@@ -62,3 +62,14 @@ flowchart TD
 - This version uses project-owned fixtures to cross-check actions and sources. WPR, WPA, and Procmon can serve as independent checks when their effective configuration, coverage, and uncertainty are recorded. [Validation plan](VALIDATION.md) · [WPR command reference](https://learn.microsoft.com/en-us/windows-hardware/test/wpt/wpr-command-line-options) · [Sysinternals Procmon](https://learn.microsoft.com/en-us/sysinternals/downloads/procmon)
 - Window sources such as UIA and live DynamoRIO or Frida probes remain research topics. Offline data adapters ship with the build. Perfetto is a reference for future analysis and interchange. [Plugin research](PLUGIN-RECONNAISSANCE.md) · [DynamoRIO](https://dynamorio.org/page_drcachesim.html) · [Frida Stalker](https://frida.re/docs/stalker/) · [Perfetto clock synchronization](https://perfetto.dev/docs/concepts/clock-sync)
 - DSH is a design reference for the module catalog and per-recording configuration. Stuttometer informs the research on circular retention and trigger windows. Its upstream GPL code and build artifacts are kept separate. [DSH bundles and profiles](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md) · [Stuttometer upstream license](https://github.com/xdr0p/stuttometer/blob/1999d3c75d87c24b4b217110dbadcd08d5e38d22/LICENSE) · [Burst capture and storage research](BURST-STORAGE.md)
+
+## Owned sources and actions
+
+```mermaid
+flowchart LR
+  P[Plan owned sources] --> R[Record and seal]
+  R --> A[Action receipt]
+  A --> V[Independent verification by action_id]
+```
+
+The built-in fixture supplies bounded sources; sealed action markers can bind optional offline sources. See the [action protocol](ACTIONS.md).

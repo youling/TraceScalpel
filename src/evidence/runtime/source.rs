@@ -141,26 +141,30 @@ impl SourceRows {
 }
 
 pub(crate) fn seal(request: SealRequest) -> io::Result<Value> {
-    let parse = decoder(&request.adapter)?;
+    let file = open_input(&request.input_id, "jsonl")?;
+    seal_from(file, &request.adapter, request.expected_sha256)
+}
+
+pub(crate) fn seal_owned(bytes: &[u8]) -> io::Result<Value> {
+    seal_from(bytes, "runtime.events.v1", None)
+}
+
+fn seal_from(reader: impl Read, adapter: &str, expected: Option<String>) -> io::Result<Value> {
+    let parse = decoder(adapter)?;
     let mut bytes = serde_json::to_vec(&Framing {
         schema: SCHEMA,
-        adapter: &request.adapter,
+        adapter,
     })?;
     bytes.push(b'\n');
     let offset = bytes.len();
-    open_input(&request.input_id, "jsonl")?
-        .take(MAX_INPUT + 1)
-        .read_to_end(&mut bytes)?;
+    reader.take(MAX_INPUT + 1).read_to_end(&mut bytes)?;
     let input = &bytes[offset..];
     let rows = SourceRows::parse(input, parse)?;
-    if request
-        .expected_sha256
-        .is_some_and(|expected| expected != rows.input_sha256)
-    {
+    if expected.is_some_and(|expected| expected != rows.input_sha256) {
         return Err(input_error("runtime input changed since preflight"));
     }
     let id = SOURCE.id(Sha256::digest(&bytes));
-    let summary = rows.summary(&id, &request.adapter);
+    let summary = rows.summary(&id, adapter);
     SOURCE.publish(&id, &bytes)?;
     Ok(summary)
 }

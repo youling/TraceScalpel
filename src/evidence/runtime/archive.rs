@@ -23,6 +23,11 @@ pub(super) const SOURCE: Seal = Seal {
     max_bytes: super::MAX_INPUT + MAX_MANIFEST_BYTES + 1,
 };
 
+pub(in crate::evidence) const ACTION: Seal = Seal {
+    kind: "action",
+    filename: "action.json",
+    max_bytes: 64 * 1024,
+};
 pub(in crate::evidence) const SESSION: Seal = Seal {
     kind: "session",
     filename: "session.json",

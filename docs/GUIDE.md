@@ -1,18 +1,20 @@
 # Your first verified source
 
+
+For v0.9.0 owned sources and actions, see the [action protocol](ACTIONS.md) and [version notes](V09.md).
 [简体中文](GUIDE.zh-CN.md) · [Home](../README.md) · [Agent API](AGENT-API.en.md)
 
 [0.8 · Receipts, sessions and optional service](V08.md)
 
-Use **Windows x64 and PowerShell 7** in an ordinary session. The five blocks run in order in the same shell. They unpack the v0.8.0 trial, seal three synthetic events, start fresh readers, and check a capture plan. No administrator access, ETW session, network activity from the sample, Python, or running target is required.
+Use **Windows x64 and PowerShell 7** in an ordinary session. The five blocks run in order in the same shell. They unpack the v0.9.0 trial, seal three synthetic events, start fresh readers, and check a capture plan. No administrator access, ETW session, network activity from the sample, Python, or running target is required.
 
 ## 1. Verify the download
 
-Download the portable ZIP and matching .sha256 from the [0.8.0 release](https://github.com/youling/TraceScalpel/releases/tag/v0.8.0) into a fresh folder. Open PowerShell there with the independently trusted release digest. The service is a separate download.
+Download the portable ZIP and matching .sha256 from the [0.9.0 release](https://github.com/youling/TraceScalpel/releases/tag/v0.9.0) into a fresh folder. Open PowerShell there with the independently trusted release digest. The service is a separate download.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-$files = @(Get-ChildItem -File -Filter 'TraceScalpel-0.8.0-windows-x64-*.zip')
+$files = @(Get-ChildItem -File -Filter 'TraceScalpel-0.9.0-windows-x64-*.zip')
 if ($files.Count -ne 1) { throw 'Expected one portable archive' }
 $name = $files[0].Name
 $zip = $files[0].FullName
@@ -53,7 +55,7 @@ function Invoke-TraceScalpelExample([string]$Method, [hashtable]$Params = @{}) {
     $reply.result
 }
 $cap = Invoke-TraceScalpelExample 'camera.capabilities'
-if ($cap.version -ne '0.8.0' -or $cap.runtime.token_elevated -ne $false -or
+if ($cap.version -ne '0.9.0' -or $cap.runtime.token_elevated -ne $false -or
     $cap.offline_source.adapters -notcontains 'runtime.events.v1') {
     throw 'Check version, reader privileges and adapters'
 }
@@ -62,7 +64,7 @@ $cap.runtime | Format-List
 $cap.methods.Count
 ```
 
-Expect **0.8.0**, **full**, **token_elevated = False** and **27** methods. Method discovery alone says nothing about whether a recording is ready.
+Expect **0.9.0**, **full**, **token_elevated = False** and **31** methods. Method discovery alone says nothing about whether a recording is ready.
 
 ## 3. Seal three synthetic events
 

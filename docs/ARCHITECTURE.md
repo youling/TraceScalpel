@@ -4,7 +4,7 @@
 
 [0.8 · 观测回执、会话与独立授权服务](V08.md)
 
-TraceScalpel v0.8.0 使用逐行 JSON-RPC。普通权限的 `tracescalpel.exe` 提供发现、规划、离线导入和封存读回。实时目标录制使用获授权的管理员入口 `tracescalpel-capture.exe`。部署方选择节点、校验制品、配置私有证据目录并管理权限和传输。 [Agent API 与舰队调用](AGENT-API.md) · [Windows x64 发行与校验](WINDOWS-DISTRIBUTION.md)
+TraceScalpel v0.9.0 使用逐行 JSON-RPC。普通权限的 `tracescalpel.exe` 提供发现、规划、离线导入和封存读回。实时目标录制使用获授权的管理员入口 `tracescalpel-capture.exe`。部署方选择节点、校验制品、配置私有证据目录并管理权限和传输。 [Agent API 与舰队调用](AGENT-API.md) · [Windows x64 发行与校验](WINDOWS-DISTRIBUTION.md)
 
 ## Windows 实时目标录制
 
@@ -62,3 +62,14 @@ flowchart TD
 - 当前版本以项目自有夹具做动作和来源对账。WPR、WPA 与 Procmon 可用于独立对照，记录实际配置、覆盖与误差。 [验证计划](VALIDATION.md) · [WPR 命令手册](https://learn.microsoft.com/en-us/windows-hardware/test/wpt/wpr-command-line-options) · [Sysinternals Procmon](https://learn.microsoft.com/en-us/sysinternals/downloads/procmon)
 - UIA 等窗口来源及实时 DynamoRIO/Frida 探针仍属调研。离线数据适配器随构建发布。Perfetto 属于后续分析与交换参考。 [插件调研](PLUGIN-RECONNAISSANCE.md) · [DynamoRIO](https://dynamorio.org/page_drcachesim.html) · [Frida Stalker](https://frida.re/docs/stalker/) · [Perfetto 多时钟同步](https://perfetto.dev/docs/concepts/clock-sync)
 - 模块目录与按次配置的设计参考 DSH。环形保留和触发窗口的调研参考 Stuttometer，GPL 上游代码和构建物独立保管。 [DSH 的 bundle 与 profile](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/basic/publish.md) · [Stuttometer 上游许可](https://github.com/xdr0p/stuttometer/blob/1999d3c75d87c24b4b217110dbadcd08d5e38d22/LICENSE) · [突发采集与存储调研](BURST-STORAGE.md)
+
+## 自有来源与动作
+
+```mermaid
+flowchart LR
+  P[规划自有来源] --> R[记录并封存]
+  R --> A[动作回执]
+  A --> V[独立读者按 action_id 核验]
+```
+
+内置 fixture 提供有界来源；封存动作标记可绑定可选离线来源。参见 [动作协议](ACTIONS.md)。

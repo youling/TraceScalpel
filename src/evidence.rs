@@ -13,7 +13,9 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
+pub(crate) mod action;
 pub(crate) mod calibration;
+pub(crate) mod owned;
 pub(crate) mod receipt;
 pub(crate) mod runtime;
 pub(crate) mod session;

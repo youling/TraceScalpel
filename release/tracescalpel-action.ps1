@@ -305,7 +305,17 @@ try {
     } finally {
         [IO.File]::Delete($pending)
     }
-    Format-Json @{state = $outcome; capture_id = $capture.capture_id; receipt_path = $dest; receipt_sha256 = (File-Hash $dest)}
+    # Preserve the portable v1 handoff even if a separate action index cannot be published.
+    $result = [ordered]@{state = $outcome; capture_id = $capture.capture_id; receipt_path = $dest; receipt_sha256 = (File-Hash $dest)}
+    if ($capture.window.marker_range -and $readerCapability.methods -ccontains 'camera.action_receipt') {
+        try {
+            $action = Invoke-Rpc $reader 'camera.action_receipt' @{capture_id = $capture.capture_id; action_ref = $ActionRef}
+            $result.action_id = $action.action_id
+        } catch {
+            $result.action_index = 'unavailable'
+        }
+    }
+    Format-Json $result
 } finally {
     Close-Endpoint $worker
     Close-Endpoint $reader
